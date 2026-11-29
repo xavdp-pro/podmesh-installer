@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# PodMesh Bare-Metal Installer Daemon v2.5.3 — Debian 13 (Trixie) Package Builder
+# PodMesh Bare-Metal Installer Daemon v2.5.6 — Debian 13 (Trixie) Package Builder
 # Packaging & Security Invariants:
 #  - Enforces 0755 on ./ and OS directories
 #  - Fails closed (exit 1) when compiled Pure Rust podmesh-installerd binary is
@@ -12,9 +12,10 @@
 # =============================================================================
 set -euo pipefail
 umask 0022
+export PATH="/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 PKG_NAME="podmesh-installer"
-PKG_VERSION="2.5.3"
+PKG_VERSION="2.5.6"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RUST_BIN="${PODMESH_INSTALLERD_BIN:-${ROOT_DIR}/backend/target/release/podmesh-installerd}"
 if [ -x "${RUST_BIN}" ]; then
@@ -66,7 +67,7 @@ fi
 
 cat << EOF > "${BUILD_DIR}/usr/lib/systemd/system/podmesh-installerd.service"
 [Unit]
-Description=PodMesh Bare-Metal Appliance Installer Daemon (Pure Rust AF_UNIX IPC v2.5.3)
+Description=PodMesh Bare-Metal Appliance Installer Daemon (Pure Rust AF_UNIX IPC v2.5.6)
 After=local-fs.target
 
 [Service]
@@ -95,10 +96,10 @@ Priority: optional
 Architecture: ${PKG_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: ${DEPENDS_LIST}
-Recommends: grub-efi-amd64-signed, wireguard-tools, sbsigntool, efibootmgr
+Recommends: squashfs-tools, grub-efi-amd64-signed, grub-pc-bin, shim-signed, wireguard-tools, sbsigntool, efibootmgr
 Maintainer: Xavier DP <xavier@xavdp.pro>
 Homepage: https://podmesh.xavdp.pro
-Description: PodMesh Bare-Metal Appliance Installer Daemon (v2.5.3)
+Description: PodMesh Bare-Metal Appliance Installer Daemon (v2.5.6)
  Autonomous headless-capable Debian 13 (Trixie) bare-metal installer daemon
  controlled via hardened AF_UNIX JSON IPC (/run/podmesh/installer.sock, 0700 dir,
  0600 socket, kernel SO_PEERCRED uid==0, BLAKE3 two-step plan->apply guard).

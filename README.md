@@ -1,8 +1,24 @@
-# PodMesh Bare-Metal Appliance Installer (`podmesh-installer`) — v2.5.3
+# PodMesh Bare-Metal Appliance Installer (`podmesh-installer`) — v2.5.6
 
 [**🤖 AI-First Headless Install & Config**](AI_INSTALL_AND_CONFIG.md) · [Intent](INTENT.md) · [Law](LAW.md) · [Lineage](LINEAGE.md) · [Agents](AGENTS.md)
 
-Autonomous Bare-Metal & Cross-Platform **Debian 13 ("Trixie") Appliance Installer** for **PodMesh / SHAPER OS v1.15**, featuring a **100% `#![forbid(unsafe_code)]` Safe-Rust Unix-Socket Installer Daemon (`podmesh-installerd` on `/run/podmesh/installer.sock` with `SO_PEERCRED` caller authentication and two-step `plan` -> `apply(plan_hash)` confirmation)** for autonomous AI agents (see **[`AI_INSTALL_AND_CONFIG.md`](AI_INSTALL_AND_CONFIG.md)**), **MeshFS FastCDC / BLAKE3 & Atomic Chunk Pools**, **WireGuard Dual-Hub sans SPOF network provisioning**, a deterministic **QEMU/KVM + SPICE + QMP automation testbench**, and an optional Flutter Linux GUI wizard.
+Autonomous Bare-Metal & Cross-Platform **Debian 13 ("Trixie") Appliance Installer** for **PodMesh / SHAPER OS v1.15**, featuring a **100% `#![forbid(unsafe_code)]` Safe-Rust Unix-Socket Installer Daemon (`podmesh-installerd` on `/run/podmesh/installer.sock` with `SO_PEERCRED` caller authentication and two-step `plan` -> `apply(plan_hash)` confirmation)** for autonomous AI agents (see **[`AI_INSTALL_AND_CONFIG.md`](AI_INSTALL_AND_CONFIG.md)**), **MeshFS FastCDC / BLAKE3 & Atomic Chunk Pools**, **Dual-Hub WireGuard network provisioning without SPOF**, a deterministic **QEMU/KVM + SPICE + QMP automation testbench**, and an optional Flutter Linux GUI wizard.
+
+---
+
+## Signed Debian 13 (Trixie) APT Installation (`deb.xavdp.pro`)
+
+Install `podmesh-installer` from our OpenPGP-signed APT repository (`870B 1386 5A81 810E 1910 9668 A7DE 52F6 2814 551B`):
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://deb.xavdp.pro/keys/xavdp-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/xavdp.gpg > /dev/null
+sudo chmod 0644 /etc/apt/keyrings/xavdp.gpg
+printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/xavdp.gpg] https://deb.xavdp.pro/podmesh trixie-stable main' \
+  | sudo tee /etc/apt/sources.list.d/podmesh.list
+sudo apt update && sudo apt install -y podmesh-installer
+```
 
 ---
 
@@ -11,16 +27,16 @@ Autonomous Bare-Metal & Cross-Platform **Debian 13 ("Trixie") Appliance Installe
 ```text
 podmesh-installer/
 ├── backend/
-│   ├── Cargo.toml                   # Safe-Rust podmesh-installerd crate (v2.5.3, #![forbid(unsafe_code)])
+│   ├── Cargo.toml                   # Safe-Rust podmesh-installerd crate (v2.5.6, #![forbid(unsafe_code)])
 │   └── src/
 │       ├── lib.rs                   # SO_PEERCRED, 2-step plan/apply, sysfs/mountinfo/Btrfs/ZFS guards, signed EFI PE/COFF verifier
 │       ├── main.rs                  # podmesh-installer-cli
 │       └── bin/podmesh-installerd.rs# Authoritative AF_UNIX JSON installer daemon (/run/podmesh/installer.sock)
 ├── packaging/
-│   ├── build-deb-installer.sh       # Debian package builder (v2.5.3)
+│   ├── build-deb-installer.sh       # Debian package builder (v2.5.6)
 │   ├── shaper-btrfs-generation-switch # Crash-recoverable transactional 3-subvolume generation switcher
 │   └── shaper-generation-recover.service # Early-boot systemd recovery unit
-├── podmesh_installer_ui/            # Native Flutter Linux Desktop GUI (v2.5.3+1)
+├── podmesh_installer_ui/            # Native Flutter Linux Desktop GUI (v2.5.6+1)
 │   ├── lib/main.dart                # 4-step dark-mode appliance installation wizard
 │   ├── linux/                       # GTK/C++ Linux runner for Debian 13 Live ISO
 │   └── pubspec.yaml
@@ -80,4 +96,16 @@ flutter build linux --release
 
 - **Canonical Governance**: See [`INTENT.md`](INTENT.md), [`LAW.md`](LAW.md), [`LINEAGE.md`](LINEAGE.md), and [`AGENTS.md`](AGENTS.md).
 - **Private Qualification Lab**: `xavdp-pro/podmesh-installer-lab`
-- **License**: Apache-2.0 (see [`LICENSE`](LICENSE) and [`DEDICATION.md`](DEDICATION.md)).
+- **License**: GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`) (see [`LICENSE`](LICENSE) and [`DEDICATION.md`](DEDICATION.md)).
+
+## Work with Xavier de Poorter
+
+I design and build infrastructure, custom applications and SaaS products. If you’re starting a project or need help with an existing system, email me directly at [xavier@xavdp.pro](mailto:xavier@xavdp.pro). A few lines about what you want to build or improve are enough. [Explore my work](https://xavdp.pro/).
+
+---
+
+## Support
+
+If you find this project useful and would like to support its development, you can buy me a coffee:
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/xavdp)

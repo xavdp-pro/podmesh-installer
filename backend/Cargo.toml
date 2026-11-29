@@ -1,6 +1,6 @@
 [package]
 name = "podmesh-installerd"
-version = "2.5.3"
+version = "2.5.6"
 edition = "2021"
 authors = ["Xavier DP <xavier@xavdp.pro>", "PodMesh Team"]
 description = "PodMesh Bare-Metal Appliance Installer Daemon (v2.5.3 Hardened AF_UNIX IPC & Two-Step Destructive Plan Guard)"

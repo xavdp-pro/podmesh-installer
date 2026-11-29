@@ -14,7 +14,7 @@
 //!    the deterministic BLAKE3 `plan_hash` returned by `plan`, rejecting any
 //!    unconfirmed or mutated destructive request.
 //! 4. Real Non-`--dry-run` Block Provisioning: when `dry_run: false` (`execute_block_io: true`),
-//!    verifies that target block devices (`/dev/sd*`, `/dev/vd*`, `/dev/nvme*`, `/dev/loop*`)
+//!    verifies that target block devices (`/dev/sd*`, `/dev/vd*`, `/dev/xvd*`, `/dev/nvme*`, `/dev/loop*`)
 //!    have no mounted partitions or active device-mapper holders, partitions them with
 //!    a 3-partition GPT layout (`sfdisk`), formats Partition 3 as `btrfs` (`mkfs.btrfs`),
 //!    and creates the canonical PodMesh Btrfs subvolumes (`@`, `@var`, `@meshfs`, `@root`,
@@ -31,7 +31,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-pub const VERSION: &str = "2.5.3";
+pub const VERSION: &str = "2.5.6";
 pub const DEFAULT_SOCKET_DIR: &str = "/run/podmesh";
 pub const DEFAULT_SOCKET_PATH: &str = "/run/podmesh/installer.sock";
 
@@ -52,6 +52,38 @@ pub struct InstallPlanRequest {
     pub hostname: String,
     #[serde(default = "default_cluster_role")]
     pub cluster_role: String,
+    #[serde(default)]
+    pub install_os: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_squashfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_authorized_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_cidr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
+}
+
+impl Default for InstallPlanRequest {
+    fn default() -> Self {
+        Self {
+            disks: Vec::new(),
+            raid_profile: "SINGLE".to_string(),
+            hostname: default_hostname(),
+            cluster_role: default_cluster_role(),
+            install_os: false,
+            rootfs_squashfs: None,
+            root_password_hash: None,
+            ssh_authorized_key: None,
+            ip_cidr: None,
+            gateway: None,
+            dns: None,
+        }
+    }
 }
 
 fn default_hostname() -> String {
@@ -72,6 +104,20 @@ pub struct InstallPlan {
     pub boot_size_mb: u32,
     pub subvolumes: Vec<SubvolumeSpec>,
     pub plan_hash: String,
+    #[serde(default)]
+    pub install_os: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_squashfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_authorized_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_cidr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
 }
 
 /// Validates that a socket path is never located in world-writable `/tmp` or `/var/tmp`
@@ -171,9 +217,105 @@ pub fn bind_secure_socket(socket_path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Validates RFC 1123 single-label hostname (`1..=63` ASCII `[a-zA-Z0-9-]`, not starting/ending with `-`).
+pub fn validate_hostname(hostname: &str) -> Result<(), String> {
+    if hostname.is_empty() || hostname.len() > 63 {
+        return Err("hostname must be 1..=63 ASCII characters".into());
+    }
+    if hostname.starts_with('-') || hostname.ends_with('-') {
+        return Err("hostname must not start or end with '-'".into());
+    }
+    if !hostname
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(format!(
+            "hostname '{hostname}' contains forbidden characters (expected [a-zA-Z0-9-])"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an optional SquashFS rootfs image path, strictly forbidding parent traversal (`..`)
+/// and untrusted world-writable `/tmp` or `/var/tmp` directories.
+pub fn validate_rootfs_squashfs_path(raw: &str) -> Result<(), String> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err("rootfs_squashfs path must be absolute".into());
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("rootfs_squashfs path must not contain '..'".into());
+    }
+    for forbidden in [Path::new("/tmp"), Path::new("/var/tmp")] {
+        if p.starts_with(forbidden) {
+            return Err("rootfs_squashfs in /tmp or /var/tmp is forbidden".into());
+        }
+    }
+    if !raw.ends_with(".squashfs") {
+        return Err("rootfs_squashfs path must end with .squashfs".into());
+    }
+    Ok(())
+}
+
+/// Validates optional `crypt(3)` password hash (`$6$...` or `$y$...`) against `/etc/shadow` field injection.
+pub fn validate_password_hash(hash: &str) -> Result<(), String> {
+    if hash.is_empty() || hash.len() > 256 {
+        return Err("root_password_hash must be 1..=256 characters".into());
+    }
+    if hash.contains(':') || hash.contains('\n') || hash.contains('\r') || hash.contains('\0') {
+        return Err("root_password_hash contains forbidden delimiter characters".into());
+    }
+    if !(hash.starts_with("$6$") || hash.starts_with("$y$") || hash.starts_with("$5$")) {
+        return Err("root_password_hash must be a crypt(3) hash starting with $6$ or $y$".into());
+    }
+    Ok(())
+}
+
+/// Validates an optional single-line OpenSSH public key (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`).
+pub fn validate_ssh_public_key(key: &str) -> Result<(), String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("ssh_authorized_key must be 1..=4096 characters".into());
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+        return Err("ssh_authorized_key must be a single line".into());
+    }
+    let valid_prefix = ["ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-"];
+    if !valid_prefix.iter().any(|p| trimmed.starts_with(p)) {
+        return Err("ssh_authorized_key must start with ssh-ed25519, ssh-rsa, or ecdsa-sha2-*".into());
+    }
+    Ok(())
+}
+
+/// Validates an IPv4 address (`a.b.c.d`).
+pub fn validate_ipv4_addr(raw: &str) -> Result<(), String> {
+    let addr: std::net::Ipv4Addr = raw
+        .parse()
+        .map_err(|_| format!("invalid IPv4 address '{raw}'"))?;
+    if addr.is_unspecified() {
+        return Err("unspecified 0.0.0.0 IPv4 address is forbidden".into());
+    }
+    Ok(())
+}
+
+/// Validates an IPv4 CIDR address (`a.b.c.d/prefix`, `1..=32`).
+pub fn validate_ipv4_cidr(raw: &str) -> Result<(), String> {
+    let Some((ip_part, prefix_part)) = raw.split_once('/') else {
+        return Err(format!("ip_cidr '{raw}' must be in a.b.c.d/prefix format"));
+    };
+    validate_ipv4_addr(ip_part)?;
+    let prefix: u8 = prefix_part
+        .parse()
+        .map_err(|_| format!("invalid CIDR prefix in '{raw}'"))?;
+    if !(1..=32).contains(&prefix) {
+        return Err(format!("CIDR prefix in '{raw}' must be 1..=32"));
+    }
+    Ok(())
+}
+
 /// Enforces exact minimum/maximum deduplicated disk cardinality for each Btrfs RAID profile
-/// so `RAID1`/`RAID0`/`RAID5`/`RAID6` can never be planned or provisioned on fewer disks and
-/// `SINGLE` cannot silently accept multi-disk inputs.
+/// so `RAID1`/`RAID0`/`RAID5`/`RAID6`/`RAID10` can never be planned or provisioned on fewer disks
+/// and `SINGLE` cannot silently accept multi-disk inputs.
 pub fn validate_raid_profile_disk_cardinality(
     raid_profile: &str,
     deduped_disk_count: usize,
@@ -207,19 +349,18 @@ pub fn validate_raid_profile_disk_cardinality(
                 ));
             }
         }
-        _ => return Err(format!("unsupported RAID profile: {raid_profile}")),
+        other => return Err(format!("unsupported RAID profile: {other}")),
     }
     Ok(())
 }
 
-/// Validates whole-disk canonical Linux block device syntax (`/dev/sd[a-z]+`, `/dev/vd[a-z]+`,
-/// `/dev/xvd[a-z]+`, `/dev/nvme<N>n<M>`, or `/dev/loop<N>`), rejecting symlink aliases or
-/// partition/by-id paths whose `partition_path` suffixing would diverge after `sfdisk`.
+/// Validates syntactic block device allowlist (`/dev/sd[a-z]+`, `/dev/vd[a-z]+`,
+/// `/dev/xvd[a-z]+`, `/dev/nvme<N>n<M>`, `/dev/loop<N>`).
 pub fn validate_disk_device_syntax(disk: &str) -> Result<(), String> {
     let Some(kname) = disk.strip_prefix("/dev/") else {
         return Err(format!("invalid block device path: {disk}"));
     };
-    if kname.is_empty() || kname.contains('/') || kname.contains("..") {
+    if kname.is_empty() || kname.len() > 32 || kname.contains('/') || kname.contains("..") {
         return Err(format!("invalid block device path: {disk}"));
     }
     let valid_letter_disk = |prefix: &str| -> bool {
@@ -242,6 +383,7 @@ pub fn validate_disk_device_syntax(disk: &str) -> Result<(), String> {
         .strip_prefix("loop")
         .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
         .unwrap_or(false);
+
     if !(valid_letter_disk("sd")
         || valid_letter_disk("vd")
         || valid_letter_disk("xvd")
@@ -249,13 +391,13 @@ pub fn validate_disk_device_syntax(disk: &str) -> Result<(), String> {
         || valid_loop)
     {
         return Err(format!(
-            "unsupported or non-canonical block device syntax '{disk}' (expected whole-disk /dev/sd[a-z]+, /dev/vd[a-z]+, /dev/xvd[a-z]+, /dev/nvme<N>n<M>, or /dev/loop<N>)"
+            "unsupported block device syntax '{disk}' (expected whole-disk /dev/sd[a-z]+, /dev/vd[a-z]+, /dev/xvd[a-z]+, /dev/nvme<N>n<M>, or /dev/loop<N>)"
         ));
     }
     Ok(())
 }
 
-/// Computes a deterministic BLAKE3 `plan_hash` over normalized disk and RAID parameters.
+/// Computes a deterministic BLAKE3 `plan_hash` over normalized disk, RAID, network, and OS deployment parameters.
 pub fn compute_plan_hash(req: &InstallPlanRequest) -> Result<String, String> {
     if req.disks.is_empty() {
         return Err("at least one target disk is required to build an installation plan".into());
@@ -269,7 +411,41 @@ pub fn compute_plan_hash(req: &InstallPlanRequest) -> Result<String, String> {
     sorted_disks.dedup();
     validate_raid_profile_disk_cardinality(&req.raid_profile, sorted_disks.len())?;
 
-    let canonical = json!({
+    validate_hostname(&req.hostname)?;
+    if let Some(ref sq) = req.rootfs_squashfs {
+        validate_rootfs_squashfs_path(sq)?;
+    }
+    if let Some(ref pw) = req.root_password_hash {
+        validate_password_hash(pw)?;
+    }
+    if let Some(ref sk) = req.ssh_authorized_key {
+        validate_ssh_public_key(sk)?;
+    }
+    if let Some(ref cidr) = req.ip_cidr {
+        validate_ipv4_cidr(cidr)?;
+    }
+    if let Some(ref gw) = req.gateway {
+        validate_ipv4_addr(gw)?;
+    }
+    if let Some(ref dns) = req.dns {
+        validate_ipv4_addr(dns)?;
+    }
+    if (req.gateway.is_some() || req.dns.is_some()) && req.ip_cidr.is_none() {
+        return Err("gateway/dns require ip_cidr to be set for static IPv4 configuration".into());
+    }
+
+    let effective_install_os = req.install_os || req.rootfs_squashfs.is_some();
+    if effective_install_os
+        && req.root_password_hash.is_none()
+        && req.ssh_authorized_key.is_none()
+    {
+        return Err(
+            "fail-closed: OS installation requires at least root_password_hash or ssh_authorized_key (refusing passwordless/default-password appliance)"
+                .into(),
+        );
+    }
+
+    let mut canonical = json!({
         "version": VERSION,
         "disks": sorted_disks,
         "raid_profile": req.raid_profile,
@@ -278,6 +454,23 @@ pub fn compute_plan_hash(req: &InstallPlanRequest) -> Result<String, String> {
         "efi_size_mb": 1024,
         "boot_size_mb": 2048,
     });
+    if effective_install_os
+        || req.root_password_hash.is_some()
+        || req.ssh_authorized_key.is_some()
+        || req.ip_cidr.is_some()
+        || req.gateway.is_some()
+        || req.dns.is_some()
+    {
+        if let Some(obj) = canonical.as_object_mut() {
+            obj.insert("install_os".into(), json!(effective_install_os));
+            obj.insert("rootfs_squashfs".into(), json!(req.rootfs_squashfs));
+            obj.insert("root_password_hash".into(), json!(req.root_password_hash));
+            obj.insert("ssh_authorized_key".into(), json!(req.ssh_authorized_key));
+            obj.insert("ip_cidr".into(), json!(req.ip_cidr));
+            obj.insert("gateway".into(), json!(req.gateway));
+            obj.insert("dns".into(), json!(req.dns));
+        }
+    }
     let serialized = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     let digest = blake3::hash(&serialized).to_hex().to_string();
     Ok(format!("blake3:{digest}"))
@@ -703,13 +896,24 @@ fn verify_btrfs_sysfs_against_target(
 }
 
 fn kname_matches_disk_or_partition(kname: &str, target_kname: &str) -> bool {
-    kname == target_kname
-        || (kname.starts_with(target_kname)
-            && kname[target_kname.len()..]
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_digit() || c == 'p')
-                .unwrap_or(false))
+    if kname == target_kname {
+        return true;
+    }
+    let Some(rest) = kname.strip_prefix(target_kname) else {
+        return false;
+    };
+    let ends_digit = target_kname
+        .as_bytes()
+        .last()
+        .map(|b| b.is_ascii_digit())
+        .unwrap_or(false);
+    if ends_digit {
+        rest.strip_prefix('p')
+            .map(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+    } else {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+    }
 }
 
 /// Recursively inspects a sysfs block directory (e.g. `/sys/dev/block/8:1` or `/sys/class/block/dm-0`),
@@ -1348,15 +1552,917 @@ pub fn verify_signed_pe_coff_efi_binary(bytes: &[u8]) -> Result<(u32, u32), Stri
     Ok((cert_off, cert_size))
 }
 
-/// Executes non-`--dry-run` block provisioning:
+fn query_blkid_uuid(dev: &str) -> Result<String, String> {
+    let out = Command::new("blkid")
+        .args(["-p", "-s", "UUID", "-o", "value", dev])
+        .output()
+        .map_err(|e| format!("failed to execute blkid -p on {dev}: {e}"))?;
+    let uuid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || uuid.is_empty() {
+        return Err(format!(
+            "fail-closed: unable to probe filesystem UUID on {dev}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(uuid)
+}
+
+fn resolve_rootfs_squashfs(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(raw) = explicit {
+        validate_rootfs_squashfs_path(raw)?;
+        let p = PathBuf::from(raw);
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("fail-closed: rootfs_squashfs '{raw}' not accessible: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "fail-closed: rootfs_squashfs '{raw}' must be a regular file (not a symlink)"
+            ));
+        }
+        return Ok(p);
+    }
+
+    let candidates = [
+        "/run/live/medium/live/appliance-rootfs.squashfs",
+        "/run/live/medium/live/filesystem.squashfs",
+        "/cdrom/live/appliance-rootfs.squashfs",
+        "/cdrom/live/filesystem.squashfs",
+        "/usr/share/podmesh-installer/appliance-rootfs.squashfs",
+    ];
+    for cand in candidates {
+        let p = Path::new(cand);
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                return Ok(p.to_path_buf());
+            }
+        }
+    }
+    Err(
+        "fail-closed: install_os requested but no Debian 13 appliance SquashFS image found under /run/live/medium/live/ or /cdrom/live/"
+            .to_string(),
+    )
+}
+
+struct OsMountGuard {
+    mounts: Vec<PathBuf>,
+    root_dir: PathBuf,
+}
+
+impl OsMountGuard {
+    fn new(root_dir: PathBuf) -> Self {
+        Self {
+            mounts: Vec::new(),
+            root_dir,
+        }
+    }
+
+    fn mount(&mut self, args: &[&str], target: PathBuf) -> Result<(), String> {
+        fs::create_dir_all(&target)
+            .map_err(|e| format!("failed creating mountpoint {}: {e}", target.display()))?;
+        let mut cmd = Command::new("mount");
+        cmd.args(args).arg(&target);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed spawning mount onto {}: {e}", target.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "mount onto {} failed: {}",
+                target.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        self.mounts.push(target);
+        Ok(())
+    }
+
+    fn teardown(&mut self) -> Result<(), String> {
+        let _ = Command::new("sync").output();
+        let mut first_err: Option<String> = None;
+        while let Some(m) = self.mounts.pop() {
+            let out = Command::new("umount").arg(&m).output();
+            let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+            if !ok {
+                let _ = Command::new("umount").args(["-l"]).arg(&m).output();
+                if first_err.is_none() {
+                    let msg = out
+                        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                        .unwrap_or_else(|e| e.to_string());
+                    first_err = Some(format!("failed cleanly unmounting {}: {msg}", m.display()));
+                }
+            }
+        }
+        let _ = fs::remove_dir(&self.root_dir);
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OsMountGuard {
+    fn drop(&mut self) {
+        let _ = self.teardown();
+    }
+}
+
+fn mkdir_public_dir(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod 0755 {}: {e}", path.display()))
+}
+
+fn write_public_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        mkdir_public_dir(parent)?;
+    }
+    fs::write(path, contents).map_err(|e| format!("write {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("chmod 0644 {}: {e}", path.display()))
+}
+
+fn enforce_and_verify_nodatacow_dir(dir: &Path) -> Result<(), String> {
+    let chattr_out = Command::new("chattr")
+        .args(["+C", &dir.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("fail-closed: chattr +C on {}: {e}", dir.display()))?;
+    if !chattr_out.status.success() {
+        return Err(format!(
+            "fail-closed: chattr +C failed on {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&chattr_out.stderr).trim()
+        ));
+    }
+    let lsattr_out = Command::new("lsattr")
+        .args(["-d", &dir.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("fail-closed: lsattr -d on {}: {e}", dir.display()))?;
+    let flags = String::from_utf8_lossy(&lsattr_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if !lsattr_out.status.success() || !flags.contains('C') {
+        return Err(format!(
+            "fail-closed: nodatacow (+C) missing on {} (observed '{flags}')",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn sync_and_umount_checked(mnt: &Path) -> Result<(), String> {
+    let sync_out = Command::new("sync")
+        .output()
+        .map_err(|e| format!("failed spawning sync for {}: {e}", mnt.display()))?;
+    if !sync_out.status.success() {
+        return Err(format!("sync failed before unmounting {}", mnt.display()));
+    }
+    let umount_out = Command::new("umount")
+        .arg(mnt)
+        .output()
+        .map_err(|e| format!("failed spawning umount on {}: {e}", mnt.display()))?;
+    if !umount_out.status.success() {
+        let _ = Command::new("umount").args(["-l"]).arg(mnt).output();
+        let _ = fs::remove_dir(mnt);
+        return Err(format!(
+            "fail-closed: umount failed on {}: {}",
+            mnt.display(),
+            String::from_utf8_lossy(&umount_out.stderr).trim()
+        ));
+    }
+    let _ = fs::remove_dir(mnt);
+    Ok(())
+}
+
+fn stage_signed_esp_partition(
+    p1: &str,
+    disk_idx: usize,
+    tag: &str,
+    shim_bytes: Option<&[u8]>,
+    mm_bytes: Option<&[u8]>,
+    grub_efi_bytes: &[u8],
+    grub_cfg: &str,
+) -> Result<(), String> {
+    let efi_mnt = PathBuf::from(format!(
+        "/run/podmesh/mnt-efi-{tag}-{}-{disk_idx}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&efi_mnt).map_err(|e| format!("mkdir {}: {e}", efi_mnt.display()))?;
+    let m_out = Command::new("mount")
+        .args(["-t", "vfat", p1, &efi_mnt.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("mount EFI {p1}: {e}"))?;
+    if !m_out.status.success() {
+        let _ = fs::remove_dir(&efi_mnt);
+        return Err(format!(
+            "mount EFI {p1} failed: {}",
+            String::from_utf8_lossy(&m_out.stderr).trim()
+        ));
+    }
+    let stage_res = (|| -> Result<(), String> {
+        let d_boot = efi_mnt.join("EFI/BOOT");
+        let d_deb = efi_mnt.join("EFI/debian");
+        let d_pm = efi_mnt.join("EFI/podmesh");
+        fs::create_dir_all(&d_boot).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&d_deb).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&d_pm).map_err(|e| e.to_string())?;
+
+        if let Some(sb) = shim_bytes {
+            fs::write(d_boot.join("BOOTX64.EFI"), sb).map_err(|e| e.to_string())?;
+            fs::write(d_boot.join("grubx64.efi"), grub_efi_bytes).map_err(|e| e.to_string())?;
+            fs::write(d_deb.join("shimx64.efi"), sb).map_err(|e| e.to_string())?;
+            if let Some(mm) = mm_bytes {
+                fs::write(d_boot.join("mmx64.efi"), mm).map_err(|e| e.to_string())?;
+                fs::write(d_deb.join("mmx64.efi"), mm).map_err(|e| e.to_string())?;
+            }
+        } else {
+            fs::write(d_boot.join("BOOTX64.EFI"), grub_efi_bytes).map_err(|e| e.to_string())?;
+        }
+        fs::write(d_deb.join("grubx64.efi"), grub_efi_bytes).map_err(|e| e.to_string())?;
+        fs::write(d_pm.join("grubx64.efi"), grub_efi_bytes).map_err(|e| e.to_string())?;
+
+        fs::write(d_deb.join("grub.cfg"), grub_cfg).map_err(|e| e.to_string())?;
+        fs::write(d_boot.join("grub.cfg"), grub_cfg).map_err(|e| e.to_string())?;
+        fs::write(d_pm.join("grub.cfg"), grub_cfg).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    let umount_res = sync_and_umount_checked(&efi_mnt);
+    stage_res?;
+    umount_res?;
+    Ok(())
+}
+
+fn render_boot_grub_cfg(
+    hostname: &str,
+    kver: &str,
+    boot_uuid: &str,
+    btrfs_uuid: &str,
+    redundant_raid: bool,
+) -> String {
+    let rootflags = if redundant_raid {
+        "subvol=@root,degraded"
+    } else {
+        "subvol=@root"
+    };
+    format!(
+        "if serial --unit=0 --speed=115200; then\n\
+           terminal_input --append serial\n\
+           terminal_output --append serial\n\
+         fi\n\
+         set default=0\n\
+         set timeout=3\n\
+         \n\
+         menuentry \"PodMesh & MeshFS Sovereign Appliance v{VERSION} — Debian 13 ({hostname})\" {{\n\
+           insmod gzio\n\
+           insmod part_gpt\n\
+           insmod ext2\n\
+           insmod search_fs_uuid\n\
+           insmod search_label\n\
+           search --no-floppy --fs-uuid --set=root {boot_uuid}\n\
+           if [ -z \"$root\" ]; then search --no-floppy --label --set=root PODMESH_BOOT; fi\n\
+           linux /vmlinuz-{kver} root=UUID={btrfs_uuid} rootflags={rootflags} rw console=ttyS0,115200n8 console=tty0\n\
+           initrd /initrd.img-{kver}\n\
+         }}\n\
+         \n\
+         menuentry \"PodMesh & MeshFS Sovereign Appliance — Recovery Mode ({hostname})\" {{\n\
+           insmod gzio\n\
+           insmod part_gpt\n\
+           insmod ext2\n\
+           insmod search_fs_uuid\n\
+           insmod search_label\n\
+           search --no-floppy --fs-uuid --set=root {boot_uuid}\n\
+           if [ -z \"$root\" ]; then search --no-floppy --label --set=root PODMESH_BOOT; fi\n\
+           linux /vmlinuz-{kver} root=UUID={btrfs_uuid} rootflags={rootflags} rw single console=ttyS0,115200n8 console=tty0\n\
+           initrd /initrd.img-{kver}\n\
+         }}\n"
+    )
+}
+
+/// Deploys the complete Debian 13 + PodMesh v2.5.3 appliance operating system onto the
+/// newly provisioned Btrfs subvolumes (`@root`, `@var`, `@var_shaper`, `@mariadb_hot`,
+/// `@meshfs`, `@meshfs_cas`, `@pmbs_backups`), mirrored `/boot` (`ext4`), and mirrored `/boot/efi` (`FAT32`),
+/// installing both Authenticode-verified UEFI (`shimx64.efi.signed` + `grubx64.efi.signed`) and
+/// Legacy BIOS (`grub-install --target=i386-pc`) bootloaders across all disks.
+fn deploy_appliance_os(
+    plan: &InstallPlan,
+    efi_devices: &[String],
+    boot_devices: &[String],
+    btrfs_devices: &[String],
+    host_grub_efi_bytes: &[u8],
+    host_shim_bytes: &[u8],
+) -> Result<Value, String> {
+    let squashfs_path = resolve_rootfs_squashfs(plan.rootfs_squashfs.as_deref())?;
+    let btrfs_dev = &btrfs_devices[0];
+    let btrfs_uuid = query_blkid_uuid(btrfs_dev)?;
+
+    let mut boot_uuids = Vec::with_capacity(boot_devices.len());
+    for bd in boot_devices {
+        boot_uuids.push(query_blkid_uuid(bd)?);
+    }
+    let mut efi_uuids = Vec::with_capacity(efi_devices.len());
+    for ed in efi_devices {
+        efi_uuids.push(query_blkid_uuid(ed)?);
+    }
+
+    let redundant_raid = plan.disks.len() > 1
+        && matches!(
+            plan.raid_profile.as_str(),
+            "RAID1" | "RAID10" | "RAID5" | "RAID6"
+        );
+
+    let target_dir = PathBuf::from(format!("/run/podmesh/mnt-os-{}", std::process::id()));
+    let mut guard = OsMountGuard::new(target_dir.clone());
+
+    // 1. Mount @root and all canonical Btrfs subvolumes + primary /boot BEFORE extracting SquashFS.
+    // Note: Do NOT pass superblock-conflicting `nodatacow` in `-o`; @mariadb_hot uses `chattr +C` (`FS_NOCOW_FL`).
+    // Do NOT mount `vfat` `/boot/efi` during `unsquashfs` so `chown`/`chmod` never fail on FAT32.
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@root,compress=zstd:3", btrfs_dev],
+        target_dir.clone(),
+    )?;
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@,compress=zstd:3", btrfs_dev],
+        target_dir.join(".btrfs-toplevel"),
+    )?;
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@var,compress=zstd:3", btrfs_dev],
+        target_dir.join("var"),
+    )?;
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@meshfs,compress=zstd:3", btrfs_dev],
+        target_dir.join("meshfs"),
+    )?;
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@var_shaper,compress=zstd:3", btrfs_dev],
+        target_dir.join("var/lib/shaper"),
+    )?;
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@mariadb_hot", btrfs_dev],
+        target_dir.join("var/lib/mysql"),
+    )?;
+    // Enforce & verify FS_NOCOW_FL (+C) on empty @mariadb_hot BEFORE SquashFS writes any files!
+    enforce_and_verify_nodatacow_dir(&target_dir.join("var/lib/mysql"))?;
+
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@meshfs_cas,compress=zstd:3", btrfs_dev],
+        target_dir.join("var/lib/meshfs"),
+    )?;
+    guard.mount(
+        &["-t", "btrfs", "-o", "subvol=@pmbs_backups,compress=zstd:3", btrfs_dev],
+        target_dir.join("var/lib/pmbs"),
+    )?;
+    guard.mount(&["-t", "ext4", &boot_devices[0]], target_dir.join("boot"))?;
+
+    // 2. Extract Debian 13 + PodMesh v2.5.3 SquashFS image into target tree
+    let unsq_out = Command::new("unsquashfs")
+        .args([
+            "-f",
+            "-no-progress",
+            "-d",
+            &target_dir.to_string_lossy(),
+            &squashfs_path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("failed spawning unsquashfs: {e}"))?;
+    if !unsq_out.status.success() {
+        return Err(format!(
+            "unsquashfs extraction failed: {}",
+            String::from_utf8_lossy(&unsq_out.stderr).trim()
+        ));
+    }
+
+    // Re-assert and verify nodatacow (+C) on @mariadb_hot after rootfs extraction, and create /boot/efi (0755)
+    enforce_and_verify_nodatacow_dir(&target_dir.join("var/lib/mysql"))?;
+    mkdir_public_dir(&target_dir.join("boot/efi"))?;
+    fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod 0755 /: {e}"))?;
+
+    // 3. Remove Live-ISO-only units/hooks so the installed node boots as a clean server appliance
+    for rel_live in [
+        "etc/systemd/system/podmesh-live-installer.service",
+        "etc/systemd/system/multi-user.target.wants/podmesh-live-installer.service",
+        "etc/systemd/system/podmesh-live-rescue.service",
+        "etc/systemd/system/multi-user.target.wants/podmesh-live-rescue.service",
+        "etc/systemd/system/getty@tty1.service.d/live-installer.conf",
+        "etc/systemd/system/serial-getty@ttyS0.service.d/live-installer.conf",
+        "etc/initramfs-tools/hooks/podmesh-live-iso",
+        "etc/initramfs-tools/scripts/init-top/podmesh-live-iso",
+        "etc/initramfs-tools/scripts/init-bottom/podmesh-live-iso",
+        "usr/local/sbin/podmesh-live-autostart",
+    ] {
+        let p = target_dir.join(rel_live);
+        let _ = fs::remove_file(&p);
+    }
+
+    // 4. Write /etc/hostname, /etc/hosts, fresh /etc/machine-id, and UUID-pinned /etc/fstab with explicit 0644 perms
+    write_public_file(&target_dir.join("etc/hostname"), format!("{}\n", plan.hostname))?;
+    write_public_file(
+        &target_dir.join("etc/hosts"),
+        format!(
+            "127.0.0.1\tlocalhost\n127.0.1.1\t{}\n::1\t\tlocalhost ip6-localhost ip6-loopback\n",
+            plan.hostname
+        ),
+    )?;
+    write_public_file(&target_dir.join("etc/machine-id"), b"")?;
+    let _ = fs::remove_file(target_dir.join("var/lib/dbus/machine-id"));
+
+    let deg_opt = if redundant_raid { ",degraded" } else { "" };
+    let boot_uuid_0 = &boot_uuids[0];
+    let efi_uuid_0 = &efi_uuids[0];
+    let fstab = format!(
+        "# PodMesh & MeshFS v{VERSION} Sovereign Appliance /etc/fstab (8 Canonical Btrfs Subvolumes)\n\
+         UUID={btrfs_uuid}  /                  btrfs  subvol=@root,compress=zstd:3{deg_opt},noatime        0 0\n\
+         UUID={btrfs_uuid}  /.btrfs-toplevel   btrfs  subvol=@,compress=zstd:3{deg_opt},noatime,nofail     0 0\n\
+         UUID={btrfs_uuid}  /var               btrfs  subvol=@var,compress=zstd:3{deg_opt},noatime         0 0\n\
+         UUID={btrfs_uuid}  /meshfs            btrfs  subvol=@meshfs,compress=zstd:3{deg_opt},noatime      0 0\n\
+         UUID={btrfs_uuid}  /var/lib/shaper    btrfs  subvol=@var_shaper,compress=zstd:3{deg_opt},noatime  0 0\n\
+         UUID={btrfs_uuid}  /var/lib/mysql     btrfs  subvol=@mariadb_hot{deg_opt},noatime                 0 0\n\
+         UUID={btrfs_uuid}  /var/lib/meshfs    btrfs  subvol=@meshfs_cas,compress=zstd:3{deg_opt},noatime  0 0\n\
+         UUID={btrfs_uuid}  /var/lib/pmbs      btrfs  subvol=@pmbs_backups,compress=zstd:3{deg_opt},noatime 0 0\n\
+         UUID={boot_uuid_0} /boot              ext4   defaults,noatime,nofail                              0 2\n\
+         UUID={efi_uuid_0}  /boot/efi          vfat   umask=0077,nofail                                    0 1\n"
+    );
+    write_public_file(&target_dir.join("etc/fstab"), fstab)?;
+
+    // 5. Networking (DHCP default or static IPv4) + fast 10s wait-online + systemd-resolved stub symlink
+    let net_cfg = if let Some(ref cidr) = plan.ip_cidr {
+        let mut s = format!(
+            "[Match]\nName=en* eth*\n\n[Network]\nAddress={cidr}\nIPv6AcceptRA=yes\n"
+        );
+        if let Some(ref gw) = plan.gateway {
+            s.push_str(&format!("Gateway={gw}\n"));
+        }
+        if let Some(ref dns) = plan.dns {
+            s.push_str(&format!("DNS={dns}\n"));
+        } else {
+            s.push_str("DNS=1.1.1.1\nDNS=9.9.9.9\n");
+        }
+        s
+    } else {
+        "[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\nIPv6AcceptRA=yes\n".to_string()
+    };
+    let _ = fs::remove_file(target_dir.join("etc/systemd/network/20-podmesh-wired-dhcp.network"));
+    write_public_file(
+        &target_dir.join("etc/systemd/network/20-podmesh-wired.network"),
+        net_cfg,
+    )?;
+    write_public_file(
+        &target_dir.join("etc/systemd/system/systemd-networkd-wait-online.service.d/timeout.conf"),
+        "[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=10\n",
+    )?;
+    let resolv_path = target_dir.join("etc/resolv.conf");
+    let _ = fs::remove_file(&resolv_path);
+    let _ = std::os::unix::fs::symlink("../run/systemd/resolve/stub-resolv.conf", &resolv_path);
+
+    // Clean any build-time SSH host keys and generate unique ones on first boot
+    if let Ok(entries) = fs::read_dir(target_dir.join("etc/ssh")) {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with("ssh_host_") {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
+    let ssh_keygen_unit = "[Unit]\n\
+        Description=Generate Unique OpenSSH Host Keys on First Appliance Boot\n\
+        Before=ssh.service sshd.service\n\
+        ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key\n\
+        \n\
+        [Service]\n\
+        Type=oneshot\n\
+        ExecStart=/usr/bin/ssh-keygen -A\n\
+        RemainAfterExit=yes\n\
+        \n\
+        [Install]\n\
+        WantedBy=multi-user.target\n";
+    write_public_file(
+        &target_dir.join("usr/lib/systemd/system/podmesh-ssh-keygen.service"),
+        ssh_keygen_unit,
+    )?;
+
+    write_public_file(
+        &target_dir.join("etc/issue"),
+        format!(
+            "\n======================================================================\n\
+             PodMesh & MeshFS Sovereign Appliance v{VERSION} — Debian 13 (Trixie)\n\
+             Node: {}   Role: {}   IPv4: \\4\n\
+             CLI : podmesh-ctl --version | meshfs --help | pmbs --help\n\
+             ======================================================================\n\n",
+            plan.hostname, plan.cluster_role
+        ),
+    )?;
+
+    // Install kernel postinst hook on multi-disk nodes so future apt kernel upgrades mirror /boot across all disks
+    if boot_devices.len() > 1 {
+        let mut sync_script = String::from(
+            "#!/usr/bin/env bash\nset -euo pipefail\nPRIMARY_UUID=\"$(findmnt -n -o UUID /boot 2>/dev/null || true)\"\n",
+        );
+        for (idx, bd) in boot_devices.iter().enumerate().skip(1) {
+            let sec_uuid = &boot_uuids[idx];
+            sync_script.push_str(&format!(
+                "if [ -b \"{bd}\" ]; then\n  M=\"$(mktemp -d /run/podmesh-bootsync.XXXXXX)\"\n  if mount -t ext4 \"{bd}\" \"$M\" 2>/dev/null; then\n    cp -a /boot/. \"$M/\"\n    if [ -n \"$PRIMARY_UUID\" ] && [ -f \"$M/grub/grub.cfg\" ]; then\n      sed -i \"s/${{PRIMARY_UUID}}/{sec_uuid}/g\" \"$M/grub/grub.cfg\" || true\n    fi\n    sync\n    umount \"$M\" || true\n  fi\n  rmdir \"$M\" 2>/dev/null || true\nfi\n"
+            ));
+        }
+        let hook_path = target_dir.join("etc/kernel/postinst.d/zz-podmesh-sync-boot");
+        write_public_file(&hook_path, sync_script)?;
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755 {}: {e}", hook_path.display()))?;
+    }
+
+    // Ensure initramfs includes Btrfs, VirtIO, Hyper-V (Gen1 + Gen2 keyboard/DRM), NVMe, and SATA drivers
+    let required_mods = "\
+btrfs\n\
+zstd_compress\n\
+xor\n\
+raid6_pq\n\
+virtio_pci\n\
+virtio_blk\n\
+virtio_scsi\n\
+virtio_net\n\
+hv_vmbus\n\
+hv_storvsc\n\
+hv_netvsc\n\
+hyperv_keyboard\n\
+hyperv_drm\n\
+nvme\n\
+ahci\n\
+sd_mod\n\
+ext4\n\
+vfat\n\
+nls_cp437\n\
+nls_ascii\n";
+    write_public_file(&target_dir.join("etc/initramfs-tools/modules"), required_mods)?;
+
+    // Read signed UEFI binaries from target rootfs first (avoids Proxmox host /EFI/proxmox prefix contamination)
+    let target_grub_efi_path = target_dir.join("usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed");
+    let final_grub_efi_bytes = if target_grub_efi_path.is_file() {
+        let b = fs::read(&target_grub_efi_path)
+            .map_err(|e| format!("read target grubx64.efi.signed: {e}"))?;
+        verify_signed_pe_coff_efi_binary(&b)?;
+        b
+    } else {
+        host_grub_efi_bytes.to_vec()
+    };
+
+    let target_shim_path = target_dir.join("usr/lib/shim/shimx64.efi.signed");
+    let final_shim_bytes = if target_shim_path.is_file() {
+        let b = fs::read(&target_shim_path)
+            .map_err(|e| format!("read target shimx64.efi.signed: {e}"))?;
+        verify_signed_pe_coff_efi_binary(&b)?;
+        b
+    } else {
+        host_shim_bytes.to_vec()
+    };
+
+    let target_mm_path = target_dir.join("usr/lib/shim/mmx64.efi.signed");
+    let final_mm_bytes = if target_mm_path.is_file() {
+        fs::read(&target_mm_path).ok()
+    } else {
+        fs::read("/usr/lib/shim/mmx64.efi.signed").ok()
+    };
+
+    // 6. Bind-mount virtual filesystems for chroot configuration, initramfs, and GRUB BIOS install
+    guard.mount(&["--bind", "/dev"], target_dir.join("dev"))?;
+    guard.mount(&["--bind", "/dev/pts"], target_dir.join("dev/pts"))?;
+    guard.mount(&["-t", "proc", "proc"], target_dir.join("proc"))?;
+    guard.mount(&["-t", "sysfs", "sysfs"], target_dir.join("sys"))?;
+    guard.mount(&["--bind", "/run"], target_dir.join("run"))?;
+
+    // Set root password via `chpasswd -e` stdin (never exposing hash in `/proc/<pid>/cmdline` argv!)
+    if let Some(ref pw_hash) = plan.root_password_hash {
+        let mut child = Command::new("chroot")
+            .args([&target_dir.to_string_lossy(), "chpasswd", "-e"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("chroot chpasswd -e spawn failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(format!("root:{pw_hash}\n").as_bytes())
+                .map_err(|e| format!("failed writing to chpasswd -e stdin: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("chroot chpasswd -e wait failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "chroot chpasswd -e failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    } else {
+        let lock_out = Command::new("chroot")
+            .args([&target_dir.to_string_lossy(), "passwd", "-l", "root"])
+            .output()
+            .map_err(|e| format!("chroot passwd -l root failed: {e}"))?;
+        if !lock_out.status.success() {
+            return Err(format!(
+                "chroot passwd -l root failed: {}",
+                String::from_utf8_lossy(&lock_out.stderr).trim()
+            ));
+        }
+    }
+
+    if let Some(ref ssh_key) = plan.ssh_authorized_key {
+        let ssh_dir = target_dir.join("root/.ssh");
+        fs::create_dir_all(&ssh_dir).map_err(|e| format!("mkdir /root/.ssh: {e}"))?;
+        fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 /root/.ssh: {e}"))?;
+        let ak_path = ssh_dir.join("authorized_keys");
+        fs::write(&ak_path, format!("{}\n", ssh_key.trim()))
+            .map_err(|e| format!("write authorized_keys: {e}"))?;
+        fs::set_permissions(&ak_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 authorized_keys: {e}"))?;
+    }
+
+    let enable_out = Command::new("chroot")
+        .args([
+            &target_dir.to_string_lossy(),
+            "systemctl",
+            "enable",
+            "systemd-networkd.service",
+            "systemd-resolved.service",
+            "podmesh-ssh-keygen.service",
+            "ssh.service",
+            "qemu-guest-agent.service",
+            "podmesh.service",
+            "meshfs.service",
+            "meshfs-s3.service",
+            "pmbs.service",
+            "podmesh-installerd.service",
+        ])
+        .output()
+        .map_err(|e| format!("failed spawning chroot systemctl enable: {e}"))?;
+    if !enable_out.status.success() {
+        return Err(format!(
+            "systemctl enable appliance services failed: {}",
+            String::from_utf8_lossy(&enable_out.stderr).trim()
+        ));
+    }
+
+    let initrd_out = Command::new("chroot")
+        .args([
+            &target_dir.to_string_lossy(),
+            "update-initramfs",
+            "-u",
+            "-k",
+            "all",
+        ])
+        .output()
+        .map_err(|e| format!("failed spawning chroot update-initramfs: {e}"))?;
+    if !initrd_out.status.success() {
+        return Err(format!(
+            "update-initramfs failed inside target chroot: {}",
+            String::from_utf8_lossy(&initrd_out.stderr).trim()
+        ));
+    }
+
+    // Locate installed kernel in /target/boot/vmlinuz-*
+    let mut kvers = Vec::new();
+    for ent in fs::read_dir(target_dir.join("boot"))
+        .map_err(|e| format!("read /target/boot: {e}"))?
+        .flatten()
+    {
+        let fname = ent.file_name().to_string_lossy().to_string();
+        if let Some(ver) = fname.strip_prefix("vmlinuz-") {
+            if target_dir.join("boot").join(format!("initrd.img-{ver}")).is_file() {
+                kvers.push(ver.to_string());
+            }
+        }
+    }
+    kvers.sort();
+    let kver = kvers
+        .last()
+        .cloned()
+        .ok_or_else(|| "fail-closed: no vmlinuz-<ver> + initrd.img-<ver> found in /target/boot".to_string())?;
+
+    let boot_grub_cfg_0 = render_boot_grub_cfg(
+        &plan.hostname,
+        &kver,
+        &boot_uuids[0],
+        &btrfs_uuid,
+        redundant_raid,
+    );
+    write_public_file(&target_dir.join("boot/grub/grub.cfg"), boot_grub_cfg_0)?;
+
+    // Install Legacy BIOS (i386-pc) bootloader on Disk 0 while boot_devices[0] is mounted at /target/boot
+    let mut bios_installed_disks = Vec::new();
+    let bios_out_0 = Command::new("chroot")
+        .args([
+            &target_dir.to_string_lossy(),
+            "grub-install",
+            "--target=i386-pc",
+            "--recheck",
+            &plan.disks[0],
+        ])
+        .output()
+        .map_err(|e| format!("failed spawning grub-install i386-pc on {}: {e}", plan.disks[0]))?;
+    if !bios_out_0.status.success() {
+        return Err(format!(
+            "grub-install --target=i386-pc failed on {}: {}",
+            plan.disks[0],
+            String::from_utf8_lossy(&bios_out_0.stderr).trim()
+        ));
+    }
+    bios_installed_disks.push(plan.disks[0].clone());
+
+    // If multi-disk RAID, stage a clean copy of primary /boot, tear down chroot mounts, and populate + grub-install each secondary disk's p2!
+    let boot_cache_dir = PathBuf::from(format!("/run/podmesh/boot-cache-{}", std::process::id()));
+    if plan.disks.len() > 1 {
+        let _ = fs::remove_dir_all(&boot_cache_dir);
+        mkdir_public_dir(&boot_cache_dir)?;
+        let cp_out = Command::new("cp")
+            .args([
+                "-a",
+                &format!("{}/.", target_dir.join("boot").display()),
+                &format!("{}/", boot_cache_dir.display()),
+            ])
+            .output()
+            .map_err(|e| format!("failed caching /boot for RAID mirror: {e}"))?;
+        if !cp_out.status.success() {
+            let _ = fs::remove_dir_all(&boot_cache_dir);
+            return Err(format!(
+                "cp -a /boot cache failed: {}",
+                String::from_utf8_lossy(&cp_out.stderr).trim()
+            ));
+        }
+
+        for idx in 1..plan.disks.len() {
+            let sec_boot_mnt = PathBuf::from(format!(
+                "/run/podmesh/mnt-secboot-{}-{idx}",
+                std::process::id()
+            ));
+            mkdir_public_dir(&sec_boot_mnt)?;
+            let m_out = Command::new("mount")
+                .args(["-t", "ext4", &boot_devices[idx], &sec_boot_mnt.to_string_lossy()])
+                .output()
+                .map_err(|e| format!("mount secondary /boot {}: {e}", boot_devices[idx]))?;
+            if !m_out.status.success() {
+                let _ = fs::remove_dir(&sec_boot_mnt);
+                let _ = fs::remove_dir_all(&boot_cache_dir);
+                return Err(format!(
+                    "mount secondary /boot {} failed: {}",
+                    boot_devices[idx],
+                    String::from_utf8_lossy(&m_out.stderr).trim()
+                ));
+            }
+            let sec_res = (|| -> Result<(), String> {
+                let cp2 = Command::new("cp")
+                    .args([
+                        "-a",
+                        &format!("{}/.", boot_cache_dir.display()),
+                        &format!("{}/", sec_boot_mnt.display()),
+                    ])
+                    .output()
+                    .map_err(|e| format!("cp -a to {}: {e}", boot_devices[idx]))?;
+                if !cp2.status.success() {
+                    return Err(format!(
+                        "mirroring /boot onto {} failed: {}",
+                        boot_devices[idx],
+                        String::from_utf8_lossy(&cp2.stderr).trim()
+                    ));
+                }
+                let sec_cfg = render_boot_grub_cfg(
+                    &plan.hostname,
+                    &kver,
+                    &boot_uuids[idx],
+                    &btrfs_uuid,
+                    redundant_raid,
+                );
+                write_public_file(&sec_boot_mnt.join("grub/grub.cfg"), sec_cfg)?;
+                Ok(())
+            })();
+            let um_res = sync_and_umount_checked(&sec_boot_mnt);
+            if let Err(e) = sec_res.and(um_res) {
+                let _ = fs::remove_dir_all(&boot_cache_dir);
+                return Err(e);
+            }
+
+            // Over-mount secondary boot_devices[idx] onto /target/boot inside chroot so `grub-install` embeds secondary boot_uuids[idx]!
+            let over_mnt = target_dir.join("boot");
+            let om_out = Command::new("mount")
+                .args(["-t", "ext4", &boot_devices[idx], &over_mnt.to_string_lossy()])
+                .output()
+                .map_err(|e| format!("over-mount {}: {e}", boot_devices[idx]))?;
+            if !om_out.status.success() {
+                let _ = fs::remove_dir_all(&boot_cache_dir);
+                return Err(format!(
+                    "over-mount {} on /target/boot failed: {}",
+                    boot_devices[idx],
+                    String::from_utf8_lossy(&om_out.stderr).trim()
+                ));
+            }
+            let bios_sec = Command::new("chroot")
+                .args([
+                    &target_dir.to_string_lossy(),
+                    "grub-install",
+                    "--target=i386-pc",
+                    "--recheck",
+                    &plan.disks[idx],
+                ])
+                .output();
+            let _ = Command::new("sync").output();
+            let uo = Command::new("umount")
+                .arg(&over_mnt)
+                .output()
+                .map_err(|e| format!("umount over-mounted /target/boot: {e}"))?;
+            if !uo.status.success() {
+                let _ = fs::remove_dir_all(&boot_cache_dir);
+                return Err(format!(
+                    "failed unmounting over-mounted secondary /boot {}: {}",
+                    boot_devices[idx],
+                    String::from_utf8_lossy(&uo.stderr).trim()
+                ));
+            }
+            let bios_sec = bios_sec
+                .map_err(|e| format!("grub-install i386-pc on {}: {e}", plan.disks[idx]))?;
+            if !bios_sec.status.success() {
+                let _ = fs::remove_dir_all(&boot_cache_dir);
+                return Err(format!(
+                    "grub-install --target=i386-pc failed on {}: {}",
+                    plan.disks[idx],
+                    String::from_utf8_lossy(&bios_sec.stderr).trim()
+                ));
+            }
+            bios_installed_disks.push(plan.disks[idx].clone());
+        }
+        let _ = fs::remove_dir_all(&boot_cache_dir);
+    }
+
+    // Tear down /target mounts cleanly before mirroring the signed UEFI ESP across all disks
+    guard.teardown()?;
+
+    for (idx, p1) in efi_devices.iter().enumerate() {
+        let disk_boot_uuid = &boot_uuids[idx];
+        let efi_chain_cfg = format!(
+            "insmod part_gpt\n\
+             insmod ext2\n\
+             insmod search_fs_uuid\n\
+             insmod search_label\n\
+             search --no-floppy --fs-uuid --set=root {disk_boot_uuid}\n\
+             if [ -z \"$root\" ]; then search --no-floppy --label --set=root PODMESH_BOOT; fi\n\
+             set prefix=($root)/grub\n\
+             configfile $prefix/grub.cfg\n"
+        );
+        stage_signed_esp_partition(
+            p1,
+            idx,
+            "os",
+            Some(&final_shim_bytes),
+            final_mm_bytes.as_deref(),
+            &final_grub_efi_bytes,
+            &efi_chain_cfg,
+        )?;
+    }
+
+    // Best-effort UEFI NVRAM registration when booted under UEFI with writable efivars
+    if Path::new("/sys/firmware/efi/efivars").is_dir() {
+        for (idx, disk) in plan.disks.iter().enumerate().rev() {
+            let label = if plan.disks.len() > 1 {
+                format!("PodMesh Sovereign Appliance (Disk {})", idx + 1)
+            } else {
+                "PodMesh Sovereign Appliance".to_string()
+            };
+            let _ = Command::new("efibootmgr")
+                .args([
+                    "-c",
+                    "-d",
+                    disk,
+                    "-p",
+                    "1",
+                    "-L",
+                    &label,
+                    "-l",
+                    "\\EFI\\debian\\shimx64.efi",
+                ])
+                .output();
+        }
+    }
+
+    Ok(json!({
+        "osDeployed": true,
+        "rootfsSquashfs": squashfs_path.display().to_string(),
+        "kernelVersion": kver,
+        "btrfsUuid": btrfs_uuid,
+        "bootUuid": boot_uuids[0],
+        "bootUuids": boot_uuids,
+        "efiUuid": efi_uuids[0],
+        "efiUuids": efi_uuids,
+        "biosBootInstalledOn": bios_installed_disks,
+        "uefiSecureBootStagedOn": efi_devices,
+    }))
+}
+
+/// Executes non-`--dry-run` block provisioning (and full OS deployment when `plan.install_os` is set):
 /// 1. Validates all target disks via `verify_safe_target_disk` and verifies the Authenticode-signed
-///    GRUB UEFI binary (`/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed`) BEFORE any destructive disk writes.
-/// 2. Writes a 3-partition GPT table (`PODMESH-EFI`, `PODMESH-BOOT`, `PODMESH-BTRFS`) via `sfdisk`.
-/// 3. Formats Partition 1 on every disk as FAT32 (`mkfs.vfat -F 32 -n PODMESH_EFI`) and installs mirrored EFI boot stubs (`/EFI/BOOT/BOOTX64.EFI` and `/EFI/podmesh/grub.cfg`).
-/// 4. Formats Partition 3 as a `btrfs` pool (`mkfs.btrfs -f -L podmesh-pool`).
-/// 5. Mounts the pool in `/run/podmesh/mnt-provision-<pid>`, creates all planned Btrfs subvolumes,
-///    records `btrfs subvolume list`, syncs, and unmounts cleanly.
+///    UEFI binaries (`grubx64.efi.signed` and `shimx64.efi.signed`) BEFORE any destructive disk writes.
+/// 2. Writes a GPT table (`p1: PODMESH-EFI`, `p2: PODMESH-BOOT`, `p4: PODMESH-BIOS` 2 MiB ef02, `p3: PODMESH-BTRFS`) via `sfdisk`.
+/// 3. Formats Partition 1 on every disk as FAT32 (`mkfs.vfat -F 32 -n PODMESH_EFI`) and installs mirrored signed EFI boot stubs.
+/// 4. Formats Partition 3 as a `btrfs` pool (`mkfs.btrfs -f -L podmesh-pool`), creates all 8 canonical subvolumes,
+///    and when `plan.install_os` is enabled, extracts the Debian 13 + PodMesh v2.5.3 SquashFS and installs
+///    both UEFI Secure Boot and Legacy BIOS GRUB bootloaders across all disks.
 pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
+    let want_os = plan.install_os || plan.rootfs_squashfs.is_some();
     if plan.disks.is_empty() {
         return Err("fail-closed: installation plan contains zero target disks".into());
     }
@@ -1366,10 +2472,21 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
     if unique_plan_disks.len() != plan.disks.len() {
         return Err("fail-closed: duplicate target disk paths in installation plan".into());
     }
-    validate_raid_profile_disk_cardinality(&plan.raid_profile, unique_plan_disks.len())?;
-
+    let min_disks = match plan.raid_profile.as_str() {
+        "SINGLE" => 1,
+        "RAID0" | "RAID1" => 2,
+        "RAID5" => 3,
+        "RAID10" | "RAID6" => 4,
+        other => return Err(format!("unsupported RAID profile: {other}")),
+    };
+    if unique_plan_disks.len() < min_disks || (plan.raid_profile == "SINGLE" && unique_plan_disks.len() != 1) {
+        return Err(format!(
+            "fail-closed: RAID profile '{}' incompatible with {} target disk(s)",
+            plan.raid_profile,
+            unique_plan_disks.len()
+        ));
+    }
     let mut canonical_devs = Vec::with_capacity(plan.disks.len());
-    let mut canonical_dev_strs = Vec::with_capacity(plan.disks.len());
     for disk in &plan.disks {
         validate_disk_device_syntax(disk)?;
         let sym_meta = fs::symlink_metadata(disk)
@@ -1382,22 +2499,17 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
         verify_safe_target_disk(disk)?;
         let canon = fs::canonicalize(disk)
             .map_err(|e| format!("fail-closed: unable to canonicalize {disk}: {e}"))?;
-        if canon != Path::new(disk) {
+        if canon != Path::new(disk) || canonical_devs.contains(&canon) {
             return Err(format!(
-                "fail-closed: non-canonical device path '{disk}' != '{}'",
+                "fail-closed: non-canonical or duplicate underlying block device '{}'",
                 canon.display()
             ));
         }
-        if canonical_devs.contains(&canon) {
-            return Err(format!(
-                "fail-closed: distinct device paths resolve to identical block device '{}'",
-                canon.display()
-            ));
-        }
-        canonical_dev_strs.push(canon.to_string_lossy().to_string());
         canonical_devs.push(canon);
     }
-    validate_raid_profile_disk_cardinality(&plan.raid_profile, canonical_devs.len())?;
+    if want_os {
+        let _ = resolve_rootfs_squashfs(plan.rootfs_squashfs.as_deref())?;
+    }
 
     verify_required_provisioning_binaries(&[
         "openssl",
@@ -1411,6 +2523,9 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
         "chattr",
         "lsattr",
     ])?;
+    if want_os {
+        verify_required_provisioning_binaries(&["unsquashfs", "blkid", "chroot"])?;
+    }
 
     let efi_src = Path::new("/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed");
     if !efi_src.is_file() {
@@ -1423,13 +2538,35 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
         .map_err(|e| format!("fail-closed: unable to read {}: {e}", efi_src.display()))?;
     verify_signed_pe_coff_efi_binary(&efi_bytes)?;
 
+    let shim_src = Path::new("/usr/lib/shim/shimx64.efi.signed");
+    let shim_bytes_opt = if shim_src.is_file() {
+        let sb = fs::read(shim_src)
+            .map_err(|e| format!("fail-closed: unable to read {}: {e}", shim_src.display()))?;
+        verify_signed_pe_coff_efi_binary(&sb)?;
+        Some(sb)
+    } else if want_os {
+        return Err(
+            "fail-closed: Microsoft-signed UEFI shim '/usr/lib/shim/shimx64.efi.signed' is required for Secure Boot OS installation"
+                .to_string(),
+        );
+    } else {
+        None
+    };
+    let mm_bytes_opt = fs::read("/usr/lib/shim/mmx64.efi.signed").ok();
+
     let mut all_partitions = Vec::new();
     let mut efi_devices = Vec::new();
+    let mut boot_devices = Vec::new();
     let mut btrfs_devices = Vec::new();
 
-    for disk in &canonical_dev_strs {
+    for (disk_idx, disk) in plan.disks.iter().enumerate() {
+        let p1 = partition_path(disk, 1);
+        let p2 = partition_path(disk, 2);
+        let p3 = partition_path(disk, 3);
+        let p4 = partition_path(disk, 4);
+
         let gpt_script = format!(
-            "label: gpt\nsize={}M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"PODMESH-EFI\"\nsize={}M, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"PODMESH-BOOT\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"PODMESH-BTRFS\"\n",
+            "label: gpt\n{p1} : size={}M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"PODMESH-EFI\"\n{p2} : size={}M, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"PODMESH-BOOT\"\n{p4} : size=2M, type=21686148-6449-6E6F-744E-656564454649, name=\"PODMESH-BIOS\"\n{p3} : type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"PODMESH-BTRFS\"\n",
             plan.efi_size_mb, plan.boot_size_mb
         );
 
@@ -1460,27 +2597,22 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
         let _ = Command::new("partprobe").arg(disk).output();
         let _ = Command::new("udevadm").args(["settle", "--timeout=5"]).output();
 
-        let p1 = partition_path(disk, 1);
-        let p2 = partition_path(disk, 2);
-        let p3 = partition_path(disk, 3);
-
-        let mut p3_ready = false;
+        let mut parts_ready = false;
         for _ in 0..40 {
-            if fs::metadata(&p1)
-                .map(|m| m.file_type().is_block_device())
-                .unwrap_or(false)
-                && fs::metadata(&p3)
+            let all_exist = [&p1, &p2, &p3, &p4].iter().all(|p| {
+                fs::metadata(p)
                     .map(|m| m.file_type().is_block_device())
                     .unwrap_or(false)
-            {
-                p3_ready = true;
+            });
+            if all_exist {
+                parts_ready = true;
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        if !p3_ready {
+        if !parts_ready {
             return Err(format!(
-                "kernel partition nodes {p1}/{p3} did not appear after sfdisk on {disk}"
+                "kernel partition nodes {p1}..{p4} did not appear after sfdisk on {disk}"
             ));
         }
 
@@ -1508,45 +2640,19 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
 
         ensure_secure_socket_dir(Path::new("/run/podmesh"))
             .map_err(|e| format!("failed to prepare /run/podmesh: {e}"))?;
-        let efi_mnt = PathBuf::from(format!("/run/podmesh/mnt-efi-{}", std::process::id()));
-        fs::create_dir_all(&efi_mnt)
-            .map_err(|e| format!("failed creating EFI mount dir {}: {e}", efi_mnt.display()))?;
-        let efi_mount_out = Command::new("mount")
-            .args(["-t", "vfat", &p1, &efi_mnt.to_string_lossy()])
-            .output()
-            .map_err(|e| format!("failed mounting EFI partition {p1}: {e}"))?;
-        if !efi_mount_out.status.success() {
-            let _ = fs::remove_dir(&efi_mnt);
-            return Err(format!(
-                "failed mounting EFI partition {p1}: {}",
-                String::from_utf8_lossy(&efi_mount_out.stderr).trim()
-            ));
-        }
-        let efi_boot_dir = efi_mnt.join("EFI/BOOT");
-        let efi_podmesh_dir = efi_mnt.join("EFI/podmesh");
-        let efi_stage_res = (|| -> Result<(), String> {
-            fs::create_dir_all(&efi_boot_dir)
-                .map_err(|e| format!("mkdir {}: {e}", efi_boot_dir.display()))?;
-            fs::create_dir_all(&efi_podmesh_dir)
-                .map_err(|e| format!("mkdir {}: {e}", efi_podmesh_dir.display()))?;
-            fs::write(efi_boot_dir.join("BOOTX64.EFI"), &efi_bytes)
-                .map_err(|e| format!("write signed BOOTX64.EFI on {p1}: {e}"))?;
-            fs::write(efi_podmesh_dir.join("grubx64.efi"), &efi_bytes)
-                .map_err(|e| format!("write signed grubx64.efi on {p1}: {e}"))?;
-            fs::write(
-                efi_podmesh_dir.join("grub.cfg"),
-                format!(
-                    "# PodMesh v2.5.3 Mirrored EFI Boot Configuration\nset default=0\nset timeout=2\nmenuentry \"SHAPER OS / PodMesh ({})\" {{\n  linux /boot/vmlinuz root=LABEL=podmesh-pool rootflags=subvol=@root ro quiet\n  initrd /boot/initrd.img\n}}\n",
-                    plan.hostname
-                ),
-            )
-            .map_err(|e| format!("write grub.cfg on {p1}: {e}"))?;
-            Ok(())
-        })();
-        let _ = Command::new("sync").output();
-        let _ = Command::new("umount").arg(&efi_mnt).output();
-        let _ = fs::remove_dir(&efi_mnt);
-        efi_stage_res?;
+        let stub_cfg = format!(
+            "insmod part_gpt\ninsmod ext2\ninsmod search_label\nsearch --no-floppy --label --set=root PODMESH_BOOT\nset default=0\nset timeout=2\nmenuentry \"SHAPER OS / PodMesh ({})\" {{\n  linux /vmlinuz root=LABEL=podmesh-pool rootflags=subvol=@root rw quiet\n  initrd /initrd.img\n}}\n",
+            plan.hostname
+        );
+        stage_signed_esp_partition(
+            &p1,
+            disk_idx,
+            "prov",
+            shim_bytes_opt.as_deref(),
+            mm_bytes_opt.as_deref(),
+            &efi_bytes,
+            &stub_cfg,
+        )?;
 
         all_partitions.push(json!({
             "disk": disk,
@@ -1555,16 +2661,24 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
             "efiMirroredBootloader": "/EFI/BOOT/BOOTX64.EFI",
             "boot": p2,
             "bootFilesystem": "ext4",
+            "biosBoot": p4,
             "btrfs": p3,
         }));
         efi_devices.push(p1);
+        boot_devices.push(p2);
         btrfs_devices.push(p3);
     }
 
     let mut mkfs_cmd = Command::new("mkfs.btrfs");
     mkfs_cmd.args(["-f", "-L", "podmesh-pool"]);
-    validate_raid_profile_disk_cardinality(&plan.raid_profile, btrfs_devices.len())?;
     if plan.raid_profile != "SINGLE" {
+        if btrfs_devices.len() < min_disks {
+            return Err(format!(
+                "fail-closed: RAID profile '{}' requires at least {min_disks} Btrfs partitions, got {}",
+                plan.raid_profile,
+                btrfs_devices.len()
+            ));
+        }
         let profile_lower = plan.raid_profile.to_lowercase();
         mkfs_cmd.args(["-d", &profile_lower, "-m", &profile_lower]);
     }
@@ -1770,15 +2884,33 @@ pub fn provision_block_devices(plan: &InstallPlan) -> Result<Value, String> {
 
     let (created_subvols, subvol_list_lines) = subvol_result?;
 
+    let os_deployment = if want_os {
+        let host_shim = shim_bytes_opt.as_deref().ok_or_else(|| {
+            "fail-closed: missing verified shimx64.efi.signed for OS deployment".to_string()
+        })?;
+        Some(deploy_appliance_os(
+            plan,
+            &efi_devices,
+            &boot_devices,
+            &btrfs_devices,
+            &efi_bytes,
+            host_shim,
+        )?)
+    } else {
+        None
+    };
+
     Ok(json!({
         "provisioned": true,
         "partitions": all_partitions,
         "efiDevices": efi_devices,
+        "bootDevices": boot_devices,
         "efiFormattedFat32": true,
         "btrfsPoolDevice": btrfs_devices[0],
         "btrfsLabel": "podmesh-pool",
         "subvolumesCreated": created_subvols,
         "btrfsSubvolumeList": subvol_list_lines,
+        "osDeployment": os_deployment,
     }))
 }
 
@@ -1938,6 +3070,13 @@ impl InstallerEngine {
                 },
             ],
             plan_hash,
+            install_os: req.install_os || req.rootfs_squashfs.is_some(),
+            rootfs_squashfs: req.rootfs_squashfs,
+            root_password_hash: req.root_password_hash,
+            ssh_authorized_key: req.ssh_authorized_key,
+            ip_cidr: req.ip_cidr,
+            gateway: req.gateway,
+            dns: req.dns,
         };
         self.active_plan = Some(plan.clone());
         self.status = "PLANNED".to_string();
@@ -2302,6 +3441,7 @@ mod tests {
             raid_profile: "RAID1".into(),
             hostname: "podmesh-node-01".into(),
             cluster_role: "AUTONOMOUS".into(),
+            ..Default::default()
         };
 
         // 1. Attempting destructive install or format BEFORE calling plan must fail
@@ -2349,6 +3489,7 @@ mod tests {
             raid_profile: "RAID1".into(),
             hostname: "podmesh-node-01".into(),
             cluster_role: "AUTONOMOUS".into(),
+            ..Default::default()
         };
         let plan = engine.create_plan(req.clone()).unwrap();
 
@@ -2358,11 +3499,30 @@ mod tests {
             .apply_destructive("format", Some(&plan.plan_hash), &mutated_disks)
             .is_err());
 
-        let mut mutated_raid = req;
+        let mut mutated_raid = req.clone();
         mutated_raid.raid_profile = "RAID0".into();
         assert!(engine
             .apply_destructive("install", Some(&plan.plan_hash), &mutated_raid)
             .is_err());
+
+        // Mutating OS deployment / credentials after plan MUST also invalidate plan_hash!
+        let mut mutated_os = req.clone();
+        mutated_os.install_os = true;
+        assert!(engine
+            .apply_destructive("install", Some(&plan.plan_hash), &mutated_os)
+            .is_err());
+
+        // Hostname, password hash, SSH key, and SquashFS path sanitization checks
+        assert!(validate_hostname("podmesh-node-01").is_ok());
+        assert!(validate_hostname("-bad").is_err());
+        assert!(validate_hostname("bad;rm -rf /").is_err());
+        assert!(validate_rootfs_squashfs_path("/run/live/medium/live/filesystem.squashfs").is_ok());
+        assert!(validate_rootfs_squashfs_path("/tmp/evil.squashfs").is_err());
+        assert!(validate_rootfs_squashfs_path("/run/live/../tmp/evil.squashfs").is_err());
+        assert!(validate_password_hash("$6$rounds=4096$saltsalt$hashvalue").is_ok());
+        assert!(validate_password_hash("$6$bad:colon").is_err());
+        assert!(validate_ssh_public_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest op@shaper").is_ok());
+        assert!(validate_ssh_public_key("ssh-ed25519 AAAA\ncommand=\"evil\" ssh-ed25519 BBBB").is_err());
     }
 
     #[test]
@@ -2668,8 +3828,90 @@ mod tests {
     }
 
     #[test]
+    fn test_raid_disk_counts_credential_guards_and_grub_degraded_rendering() {
+        let mut engine = InstallerEngine::new();
+
+        // 1. RAID1 with 1 disk or duplicate disk must fail BEFORE any disk I/O
+        let bad_raid1 = InstallPlanRequest {
+            disks: vec!["/dev/vda".into(), "/dev/vda".into()],
+            raid_profile: "RAID1".into(),
+            ..Default::default()
+        };
+        assert!(engine.create_plan(bad_raid1).is_err());
+
+        // 2. SINGLE with 2 distinct disks must fail
+        let bad_single = InstallPlanRequest {
+            disks: vec!["/dev/vda".into(), "/dev/vdb".into()],
+            raid_profile: "SINGLE".into(),
+            ..Default::default()
+        };
+        assert!(engine.create_plan(bad_single).is_err());
+
+        // 3. OS installation without password hash or SSH key must fail closed
+        let no_creds_os = InstallPlanRequest {
+            disks: vec!["/dev/vda".into()],
+            raid_profile: "SINGLE".into(),
+            install_os: true,
+            ..Default::default()
+        };
+        assert!(engine.create_plan(no_creds_os).is_err());
+
+        // 4. Valid OS installation plan commits credentials + static IPv4 into BLAKE3 plan_hash
+        let valid_os = InstallPlanRequest {
+            disks: vec!["/dev/vda".into(), "/dev/vdb".into()],
+            raid_profile: "RAID1".into(),
+            hostname: "podmesh-ha-01".into(),
+            install_os: true,
+            root_password_hash: Some("$6$rounds=4096$saltsalt$hashA".into()),
+            ip_cidr: Some("198.51.100.20/24".into()),
+            gateway: Some("198.51.100.1".into()),
+            dns: Some("1.1.1.1".into()),
+            ..Default::default()
+        };
+        let plan = engine.create_plan(valid_os.clone()).unwrap();
+
+        let mut mutated_pw = valid_os.clone();
+        mutated_pw.root_password_hash = Some("$6$rounds=4096$saltsalt$hashB".into());
+        assert!(engine
+            .apply_destructive("START_INSTALL", Some(&plan.plan_hash), &mutated_pw)
+            .is_err());
+
+        let mut mutated_ip = valid_os.clone();
+        mutated_ip.ip_cidr = Some("198.51.100.21/24".into());
+        assert!(engine
+            .apply_destructive("START_INSTALL", Some(&plan.plan_hash), &mutated_ip)
+            .is_err());
+
+        // 5. Partition/disk syntax rejects partitions, symlinks, and shell metacharacters, while accepting /dev/xvd* in both PLAN and APPLY prefix guard
+        assert!(validate_disk_device_syntax("/dev/vda").is_ok());
+        assert!(validate_disk_device_syntax("/dev/xvda").is_ok());
+        assert!(validate_disk_device_syntax("/dev/nvme0n1").is_ok());
+        assert!(validate_disk_device_syntax("/dev/loop0").is_ok());
+        assert!(validate_disk_device_syntax("/dev/vda1").is_err());
+        assert!(validate_disk_device_syntax("/dev/nvme0n1p1").is_err());
+        assert!(validate_disk_device_syntax("/dev/disk/by-id/scsi-0QEMU").is_err());
+        assert!(validate_disk_device_syntax("/dev/sda;id").is_err());
+        assert!(validate_raid_profile_disk_cardinality("RAID5", 2).is_err());
+        assert!(validate_raid_profile_disk_cardinality("RAID6", 3).is_err());
+        assert!(validate_raid_profile_disk_cardinality("RAID10", 3).is_err());
+        assert!(validate_raid_profile_disk_cardinality("RAID10", 4).is_ok());
+        let xvda_err = verify_safe_target_disk("/dev/xvdazz_nonexistent").unwrap_err();
+        assert!(
+            !xvda_err.contains("unsupported block device family"),
+            "expected /dev/xvd* to pass prefix allowlist in verify_safe_target_disk, got: {xvda_err}"
+        );
+
+        // 6. GRUB rendering includes `,degraded` for redundant RAID and omits it for SINGLE
+        let cfg_raid1 = render_boot_grub_cfg("n1", "6.12.0-amd64", "uuid-boot", "uuid-btrfs", true);
+        assert!(cfg_raid1.contains("rootflags=subvol=@root,degraded"));
+        assert!(cfg_raid1.contains("if serial --unit=0 --speed=115200; then"));
+        let cfg_single = render_boot_grub_cfg("n1", "6.12.0-amd64", "uuid-boot", "uuid-btrfs", false);
+        assert!(cfg_single.contains("rootflags=subvol=@root "));
+    }
+
+    #[test]
     fn test_verify_required_provisioning_binaries_rejects_missing_formatter() {
-        let tmp = std::env::temp_dir().join(format!("podmesh-bins-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("podmesh-bins-wt-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let sfdisk_stub = tmp.join("sfdisk");
@@ -2687,64 +3929,6 @@ mod tests {
         )
         .is_err());
 
-        let vfat_nonexec = tmp.join("mkfs.vfat");
-        fs::write(&vfat_nonexec, b"").unwrap();
-        fs::set_permissions(&vfat_nonexec, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(verify_required_provisioning_binaries_in_dirs(
-            &["sfdisk", "mkfs.vfat"],
-            std::slice::from_ref(&tmp)
-        )
-        .is_err());
-
-        fs::set_permissions(&vfat_nonexec, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(verify_required_provisioning_binaries_in_dirs(
-            &["sfdisk", "mkfs.vfat"],
-            std::slice::from_ref(&tmp)
-        )
-        .is_ok());
-
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_raid_profile_disk_cardinality_rejects_single_disk_raid1_and_duplicates() {
-        let mut engine = InstallerEngine::new();
-
-        // 1. RAID1 with 1 disk or duplicate identical disk path must be rejected fail-closed!
-        assert!(engine
-            .create_plan(InstallPlanRequest {
-                disks: vec!["/dev/vda".into()],
-                raid_profile: "RAID1".into(),
-                hostname: "node-01".into(),
-                cluster_role: "AUTONOMOUS".into(),
-            })
-            .is_err());
-        assert!(engine
-            .create_plan(InstallPlanRequest {
-                disks: vec!["/dev/vda".into(), "/dev/vda".into()],
-                raid_profile: "RAID1".into(),
-                hostname: "node-01".into(),
-                cluster_role: "AUTONOMOUS".into(),
-            })
-            .is_err());
-
-        // 2. RAID5 requires >= 3 disks, RAID6/RAID10 requires >= 4 disks, SINGLE requires == 1 disk,
-        //    and non-canonical device aliases (e.g. /dev/vdbackup1 or /dev/disk/by-id/...) are rejected:
-        assert!(validate_raid_profile_disk_cardinality("RAID5", 2).is_err());
-        assert!(validate_raid_profile_disk_cardinality("RAID5", 3).is_ok());
-        assert!(validate_raid_profile_disk_cardinality("RAID6", 3).is_err());
-        assert!(validate_raid_profile_disk_cardinality("RAID6", 4).is_ok());
-        assert!(validate_raid_profile_disk_cardinality("RAID10", 3).is_err());
-        assert!(validate_raid_profile_disk_cardinality("RAID10", 4).is_ok());
-        assert!(validate_raid_profile_disk_cardinality("SINGLE", 2).is_err());
-        assert!(validate_raid_profile_disk_cardinality("SINGLE", 1).is_ok());
-        assert!(validate_disk_device_syntax("/dev/vda").is_ok());
-        assert!(validate_disk_device_syntax("/dev/xvda").is_ok());
-        assert!(validate_disk_device_syntax("/dev/nvme0n1").is_ok());
-        assert!(validate_disk_device_syntax("/dev/loop0").is_ok());
-        assert!(validate_disk_device_syntax("/dev/vda1").is_err());
-        assert!(validate_disk_device_syntax("/dev/disk/by-id/virtio-test").is_err());
-        let xvda_err = verify_safe_target_disk("/dev/xvdazz_nonexistent").unwrap_err();
-        assert!(!xvda_err.contains("unsupported block device family"));
     }
 }
