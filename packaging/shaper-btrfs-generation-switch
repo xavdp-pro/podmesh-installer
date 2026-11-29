@@ -1,0 +1,3296 @@
+#!/usr/bin/env bash
+# =============================================================================
+# SHAPER OS v1.15 / PodMesh v2.5.3 — Idempotent 3-Subvolume Generation Switcher
+# Replays or executes /run/podmesh/btrfs-pool-root/shaper-generation-tx.json
+# across @root, @var_shaper, and @mariadb_hot using mv -T --exchange
+# (renameat2 RENAME_EXCHANGE) guided by immutable Btrfs rootids, serialized by
+# an exclusive /run/shaper-generation-switch.lock flock, with full partner
+# pre-validation before the first unmount/exchange and two-phase active-root
+# verification (PENDING_REBOOT_VERIFICATION -> reboot ->
+# btrfs inspect-internal rootid / == target_rootid -> COMMITTED).
+# =============================================================================
+set -euo pipefail
+export LC_ALL=C
+export PATH="${PATH}:/usr/sbin:/sbin"
+
+MODE="${1:---recover}"
+ARG2="${2:-}"
+REBOOT_FLAG=""
+
+# Isolate self-test override variables strictly to --self-test-u64 so production invocations
+# ignore inherited caller environment variables.
+if [ "$MODE" != "--self-test-u64" ]; then
+  unset SHAPER_BTRFS_POOL_ROOT SHAPER_GENERATION_LOCK_FILE SHAPER_FENCING_DIR SHAPER_FENCING_GID \
+        SHAPER_VAR_SHAPER_MNT SHAPER_SKIP_LIVE_SYSTEMCTL_CHECK SHAPER_AUX_ENV_ROOT SHAPER_SYSTEMD_EXPECTED_UID
+fi
+
+POOL_ROOT="${SHAPER_BTRFS_POOL_ROOT:-/run/podmesh/btrfs-pool-root}"
+LOCK_FILE="${SHAPER_GENERATION_LOCK_FILE:-/run/shaper-generation-switch.lock}"
+FENCING_DIR="${SHAPER_FENCING_DIR:-/var/lib/shaper-fencing}"
+FENCING_GID="${SHAPER_FENCING_GID:-1000}"
+VAR_SHAPER_MNT="${SHAPER_VAR_SHAPER_MNT:-/var/lib/shaper}"
+TX_FILE="${POOL_ROOT}/shaper-generation-tx.json"
+
+USAGE_MSG="Usage: $0 [--recover [--reboot-to-activate]|--promote [--reboot-to-activate]|--rollback [--reboot-to-activate]|--seed-floor <u64>|--verify-vm-instance <inst>|--self-test-u64]"
+
+if [ "$MODE" = "--seed-floor" ] || [ "$MODE" = "--verify-vm-instance" ]; then
+  if [ -z "$ARG2" ] || [ $# -gt 2 ]; then
+    echo "$USAGE_MSG" >&2
+    exit 2
+  fi
+elif [ "$MODE" = "--recover" ] || [ "$MODE" = "--promote" ] || [ "$MODE" = "--rollback" ] || [ "$MODE" = "--self-test-u64" ]; then
+  REBOOT_FLAG="$ARG2"
+  if [ -n "$REBOOT_FLAG" ] && [ "$REBOOT_FLAG" != "--reboot-to-activate" ]; then
+    echo "$USAGE_MSG" >&2
+    exit 2
+  fi
+else
+  echo "$USAGE_MSG" >&2
+  exit 2
+fi
+
+if [ "$MODE" != "--self-test-u64" ] && [ "$MODE" != "--verify-vm-instance" ]; then
+  mkdir -p "$(dirname "$LOCK_FILE")"
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "ABORT: concurrent shaper-btrfs-generation-switch invocation holds ${LOCK_FILE}" >&2
+    exit 1
+  fi
+fi
+
+is_valid_vm_instance_name() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+is_pos_uint() {
+  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
+}
+
+is_nonneg_uint() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+# Exact unsigned 64-bit integer domain [0 .. 18446744073709551615] matching Rust u64
+# without Bash signed 64-bit arithmetic wrap or jq IEEE-754 f64 rounding.
+is_u64() {
+  local V="${1:-}"
+  [[ "$V" =~ ^(0|[1-9][0-9]{0,19})$ ]] || return 1
+  if [ "${#V}" -eq 20 ] && [[ "$V" > "18446744073709551615" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+is_pos_u64() {
+  local V="${1:-}"
+  is_u64 "$V" && [ "$V" != "0" ]
+}
+
+u64_gt() {
+  local A="${1:-}" B="${2:-}"
+  is_u64 "$A" && is_u64 "$B" || return 2
+  if [ "${#A}" -ne "${#B}" ]; then
+    [ "${#A}" -gt "${#B}" ]
+  else
+    [[ "$A" > "$B" ]]
+  fi
+}
+
+u64_lt() {
+  u64_gt "${2:-}" "${1:-}"
+}
+
+u64_checked_inc() {
+  local V="${1:-}"
+  if ! is_u64 "$V"; then
+    echo "ABORT: invalid u64 fencing epoch '${V}'" >&2
+    return 1
+  fi
+  if [ "$V" = "18446744073709551615" ]; then
+    echo "ABORT: u64::MAX fencing epoch overflow ('${V}' + 1)" >&2
+    return 1
+  fi
+  if [ "${#V}" -lt 19 ]; then
+    printf '%s\n' "$((V + 1))"
+    return 0
+  fi
+  local HI="${V%?????????}"
+  local LO="${V#${HI}}"
+  local LO_NUM=$((10#${LO} + 1))
+  if [ "$LO_NUM" -eq 1000000000 ]; then
+    local HI_NUM=$((10#${HI} + 1))
+    printf '%s000000000\n' "$HI_NUM"
+  else
+    printf '%s%09d\n' "$HI" "$LO_NUM"
+  fi
+}
+
+is_canonical_subvol_name() {
+  [[ "${1:-}" =~ ^@[A-Za-z0-9._-]+$ ]]
+}
+
+resolve_expected_uid_gid() {
+  local SPEC="$1"
+  local USER_PART="${SPEC%%:*}"
+  local GRP_PART="${SPEC#*:}"
+  local RESOLVED_UID="" RESOLVED_GID=""
+  if is_nonneg_uint "$USER_PART"; then
+    RESOLVED_UID="$USER_PART"
+  else
+    RESOLVED_UID="$(id -u "$USER_PART")" || return 1
+  fi
+  if is_nonneg_uint "$GRP_PART"; then
+    RESOLVED_GID="$GRP_PART"
+  else
+    RESOLVED_GID="$(getent group "$GRP_PART" | cut -d: -f3)" || return 1
+    [ -n "$RESOLVED_GID" ] || return 1
+  fi
+  printf '%s:%s\n' "$RESOLVED_UID" "$RESOLVED_GID"
+}
+
+verify_fencing_file_exact() {
+  local FILE_PATH="$1" EXP_MODE="$2" EXP_OWNER="$3" EXP_CONTENT="$4"
+  if [ -L "$FILE_PATH" ] || [ ! -f "$FILE_PATH" ]; then
+    echo "ABORT: fencing file ${FILE_PATH} is missing, not a regular file, or a symlink" >&2
+    return 1
+  fi
+  local EXP_UG="" GOT_UG="" GOT_MODE="" GOT_LINKS="" GOT_CONTENT=""
+  EXP_UG="$(resolve_expected_uid_gid "$EXP_OWNER")" || return 1
+  GOT_UG="$(stat -c '%u:%g' "$FILE_PATH")" || return 1
+  GOT_MODE="$(stat -c '%04a' "$FILE_PATH")" || return 1
+  GOT_LINKS="$(stat -c '%h' "$FILE_PATH")" || return 1
+  if [ "$GOT_LINKS" != "1" ] || [ "$GOT_UG" != "$EXP_UG" ] || [ "$GOT_MODE" != "$EXP_MODE" ]; then
+    echo "ABORT: fencing file ${FILE_PATH} metadata mismatch (links=${GOT_LINKS} ug=${GOT_UG} mode=${GOT_MODE}, expected 1 ${EXP_UG} ${EXP_MODE})" >&2
+    return 1
+  fi
+  GOT_CONTENT="$(cat "$FILE_PATH")" || return 1
+  if [ "$GOT_CONTENT" != "$EXP_CONTENT" ]; then
+    echo "ABORT: fencing file ${FILE_PATH} read-back content mismatch" >&2
+    return 1
+  fi
+  return 0
+}
+
+prepare_and_verify_fencing_dir() {
+  local PARENT_DIR="" GRANDPARENT_DIR=""
+  PARENT_DIR="$(dirname "$FENCING_DIR")" || return 1
+  GRANDPARENT_DIR="$(dirname "$PARENT_DIR")" || return 1
+  for CHECK_DIR in "$GRANDPARENT_DIR" "$PARENT_DIR"; do
+    if [ -n "$CHECK_DIR" ] && [ "$CHECK_DIR" != "/" ]; then
+      if [ -L "$CHECK_DIR" ] || [ ! -d "$CHECK_DIR" ]; then
+        echo "ABORT: fencing parent path ${CHECK_DIR} is missing, not a directory, or a symlink" >&2
+        return 1
+      fi
+    fi
+  done
+
+  if [ -L "$FENCING_DIR" ]; then
+    echo "ABORT: fencing directory ${FENCING_DIR} must not be a symlink" >&2
+    return 1
+  fi
+  if [ -e "$FENCING_DIR" ]; then
+    if [ ! -d "$FENCING_DIR" ]; then
+      echo "ABORT: fencing path ${FENCING_DIR} exists and is not a directory" >&2
+      return 1
+    fi
+    chown "0:${FENCING_GID}" "$FENCING_DIR" || return 1
+    chmod 0750 "$FENCING_DIR" || return 1
+  else
+    install -d -m 0750 -o 0 -g "$FENCING_GID" "$FENCING_DIR" || return 1
+  fi
+  if [ -L "$FENCING_DIR" ] || [ ! -d "$FENCING_DIR" ]; then
+    echo "ABORT: post-create verification failed for ${FENCING_DIR}" >&2
+    return 1
+  fi
+  local DIR_META="" EXP_DIR_UG=""
+  EXP_DIR_UG="$(resolve_expected_uid_gid "0:${FENCING_GID}")" || return 1
+  DIR_META="$(stat -c '%04a %u:%g' "$FENCING_DIR")" || return 1
+  if [ "$DIR_META" != "0750 ${EXP_DIR_UG}" ]; then
+    echo "ABORT: fencing dir ${FENCING_DIR} metadata '${DIR_META}' != '0750 ${EXP_DIR_UG}'" >&2
+    return 1
+  fi
+  local SYM_HITS=""
+  SYM_HITS="$(find "$FENCING_DIR" -maxdepth 1 -type l)" || {
+    echo "ABORT: find failed checking symlinks inside ${FENCING_DIR}" >&2
+    return 1
+  }
+  if [ -n "$SYM_HITS" ]; then
+    echo "ABORT: symlink entry detected inside ${FENCING_DIR}" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Strict raw-byte single-line canonical u64 file reader rejecting NUL bytes, trailing blank lines ("7\n\n"),
+# internal spaces ("1 2\n"), leading zeros, signs, and >64B files BEFORE Bash command substitution.
+parse_strict_u64_text() {
+  local RAW="$1"
+  RAW="${RAW%$'\r'}"
+  if [[ "$RAW" == *$'\n'* ]] || [[ "$RAW" == *$'\r'* ]]; then
+    return 1
+  fi
+  is_u64 "$RAW" || return 1
+  printf "%s\n" "$RAW"
+}
+
+read_strict_u64_file() {
+  local FILE_PATH="$1"
+  if [ -L "$FILE_PATH" ] || [ ! -f "$FILE_PATH" ]; then
+    return 1
+  fi
+  local BYTE_LEN="" NO_NUL_LEN="" NL_COUNT="" LAST_BYTE="" RAW=""
+  BYTE_LEN="$(wc -c < "$FILE_PATH")" || return 1
+  if [ "$BYTE_LEN" -lt 1 ] || [ "$BYTE_LEN" -gt 64 ]; then
+    return 1
+  fi
+  NO_NUL_LEN="$(tr -d '\000' < "$FILE_PATH" | wc -c)" || return 1
+  if [ "$NO_NUL_LEN" -ne "$BYTE_LEN" ]; then
+    return 1
+  fi
+  NL_COUNT="$(tr -cd '\n' < "$FILE_PATH" | wc -c)" || return 1
+  if [ "$NL_COUNT" -gt 1 ]; then
+    return 1
+  fi
+  if [ "$NL_COUNT" -eq 1 ]; then
+    LAST_BYTE="$(tail -c 1 "$FILE_PATH" | od -An -tx1 | tr -d ' \n')" || return 1
+    if [ "$LAST_BYTE" != "0a" ]; then
+      return 1
+    fi
+  fi
+  RAW="$(cat "$FILE_PATH")" || return 1
+  parse_strict_u64_text "$RAW" || return 1
+}
+
+read_strict_fencing_env_file() {
+  local ENV_PATH="$1"
+  if [ -L "$ENV_PATH" ] || [ ! -f "$ENV_PATH" ]; then
+    return 1
+  fi
+  local BYTE_LEN="" NO_NUL_LEN="" ACTIVE_LINES="" MATCH_COUNT="" ENTRY="" VAL=""
+  BYTE_LEN="$(wc -c < "$ENV_PATH")" || return 1
+  if [ "$BYTE_LEN" -lt 1 ] || [ "$BYTE_LEN" -gt 512 ]; then
+    return 1
+  fi
+  NO_NUL_LEN="$(tr -d '\000' < "$ENV_PATH" | wc -c)" || return 1
+  if [ "$NO_NUL_LEN" -ne "$BYTE_LEN" ]; then
+    return 1
+  fi
+  ACTIVE_LINES="$(grep -vE "^[[:space:]]*(#|$)" "$ENV_PATH" || true)"
+  if [ -z "$ACTIVE_LINES" ]; then
+    return 1
+  fi
+  MATCH_COUNT="$(printf "%s\n" "$ACTIVE_LINES" | wc -l)"
+  if [ "$MATCH_COUNT" -ne 1 ]; then
+    return 1
+  fi
+  ENTRY="${ACTIVE_LINES%$'\r'}"
+  if [[ ! "$ENTRY" =~ ^SHAPER_FENCING_EPOCH=(0|[1-9][0-9]{0,19})$ ]]; then
+    return 1
+  fi
+  VAL="${ENTRY#SHAPER_FENCING_EPOCH=}"
+  is_u64 "$VAL" || return 1
+  printf "%s\n" "$VAL"
+}
+
+# Verifies regular non-symlink systemd unit/drop-in metadata (st_nlink == 1, expected owner UID,
+# and zero group/world write bits).
+verify_systemd_regular_file_meta() {
+  local FILE_PATH="$1"
+  local EXP_UID="${SHAPER_SYSTEMD_EXPECTED_UID:-0}"
+  if [ -L "$FILE_PATH" ] || [ ! -f "$FILE_PATH" ]; then
+    echo "ABORT: systemd config file ${FILE_PATH} is missing, not a regular file, or a symlink" >&2
+    return 1
+  fi
+  local GOT_LINKS="" GOT_UID="" GOT_MODE=""
+  GOT_LINKS="$(stat -c '%h' "$FILE_PATH")" || return 1
+  GOT_UID="$(stat -c '%u' "$FILE_PATH")" || return 1
+  GOT_MODE="$(stat -c '%a' "$FILE_PATH")" || return 1
+  if [ "$GOT_LINKS" != "1" ] || [ "$GOT_UID" != "$EXP_UID" ] || [ $(( (8#${GOT_MODE} & 8#022) )) -ne 0 ]; then
+    echo "ABORT: systemd config file ${FILE_PATH} metadata invalid (links=${GOT_LINKS} uid=${GOT_UID} mode=${GOT_MODE}, expected links=1 uid=${EXP_UID} non-group/world-writable)" >&2
+    return 1
+  fi
+  local RAW_LEN="" CLEAN_LEN=""
+  RAW_LEN="$(wc -c < "$FILE_PATH")" || return 1
+  if [ "$RAW_LEN" -lt 1 ]; then
+    echo "ABORT: empty 0-byte systemd config or mask file forbidden at ${FILE_PATH}" >&2
+    return 1
+  fi
+  CLEAN_LEN="$(tr -d '\000\r' < "$FILE_PATH" | wc -c)" || return 1
+  if [ "$RAW_LEN" != "$CLEAN_LEN" ]; then
+    echo "ABORT: NUL or CR byte forbidden in systemd config file ${FILE_PATH}" >&2
+    return 1
+  fi
+  if ! LC_ALL=C awk '{ if ($0 ~ /[\000-\010\013-\037\177]/ || index($0, "\357\273\277") > 0 || index($0, "\376\377") > 0 || index($0, "\377\376") > 0) exit 16 }' "$FILE_PATH"; then
+    echo "ABORT: forbidden control byte or BOM in systemd config file ${FILE_PATH}" >&2
+    return 1
+  fi
+  command -v iconv >/dev/null 2>&1 || {
+    echo "ABORT: iconv is required to verify valid UTF-8 in ${FILE_PATH}" >&2
+    return 1
+  }
+  if ! iconv -f UTF-8 -t UTF-8 "$FILE_PATH" >/dev/null 2>&1; then
+    echo "ABORT: invalid UTF-8 byte sequence forbidden in systemd config file ${FILE_PATH}" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Verifies auxiliary EnvironmentFile targets (/etc/shaper/vault.env and /etc/shaper/vm/*/instance.env)
+# under ROOT_DIR so neither can override canonical VM disk paths or host/guest fencing files.
+verify_auxiliary_shaper_env_files() {
+  local ROOT_DIR="$1"
+  local PREFIX="${ROOT_DIR%/}"
+  local REL="" SYM_VM="" ENV_LIST="" EF=""
+  for REL in etc etc/shaper etc/shaper/vm; do
+    if [ -L "${PREFIX}/${REL}" ]; then
+      echo "ABORT: symlink forbidden at ${PREFIX}/${REL}" >&2
+      return 1
+    fi
+  done
+  if [ -e "${PREFIX}/etc/shaper/vault.env" ]; then
+    verify_systemd_regular_file_meta "${PREFIX}/etc/shaper/vault.env" || return 1
+    if ! LC_ALL=C awk '
+      {
+        if ($0 ~ /[\000-\010\013-\037\177]/ || index($0, "\357\273\277") > 0 || index($0, "\376\377") > 0 || index($0, "\377\376") > 0) exit 16
+        s = $0
+        sub(/^[ \t]+/, "", s)
+        sub(/[ \t]+$/, "", s)
+        if (s == "" || substr(s, 1, 1) == "#" || substr(s, 1, 1) == ";") next
+        if (index(s, "\\") > 0) exit 18
+        if (s !~ /^(export[ \t]+)?VAULT_MASTER_KEY=([0-9A-Fa-f]{64}|"[0-9A-Fa-f]{64}"|\x27[0-9A-Fa-f]{64}\x27)$/) {
+          exit 17
+        }
+      }
+    ' "${PREFIX}/etc/shaper/vault.env"; then
+      echo "ABORT: forbidden fencing/disk path override, unbalanced quote, backslash escape, or invalid encoding in ${PREFIX}/etc/shaper/vault.env" >&2
+      return 1
+    fi
+  fi
+  if [ -d "${PREFIX}/etc/shaper/vm" ]; then
+    SYM_VM="$(find "${PREFIX}/etc/shaper/vm" -maxdepth 3 -type l)" || {
+      echo "ABORT: find failed checking symlinks under ${PREFIX}/etc/shaper/vm" >&2
+      return 1
+    }
+    if [ -n "$SYM_VM" ]; then
+      echo "ABORT: symlink forbidden under ${PREFIX}/etc/shaper/vm: ${SYM_VM}" >&2
+      return 1
+    fi
+    ENV_LIST="$(find "${PREFIX}/etc/shaper/vm" -maxdepth 2 -mindepth 1 -name '*.env')" || {
+      echo "ABORT: find failed scanning *.env under ${PREFIX}/etc/shaper/vm" >&2
+      return 1
+    }
+    while IFS= read -r EF; do
+      [ -n "$EF" ] || continue
+      verify_systemd_regular_file_meta "$EF" || return 1
+      if ! LC_ALL=C awk '
+        {
+          if ($0 ~ /[\000-\010\013-\037\177]/ || index($0, "\357\273\277") > 0 || index($0, "\376\377") > 0 || index($0, "\377\376") > 0) exit 16
+          s = $0
+          sub(/^[ \t]+/, "", s)
+          sub(/[ \t]+$/, "", s)
+          if (s == "" || substr(s, 1, 1) == "#" || substr(s, 1, 1) == ";") next
+          if (index(s, "\\") > 0) exit 18
+          if (s !~ /^SHAPER_VM_(GUEST_CID|VSOCK_PORT)=([1-9][0-9]{0,8}|"[1-9][0-9]{0,8}"|\x27[1-9][0-9]{0,8}\x27)$/ &&
+              s !~ /^SHAPER_VM_RUN_ID=([A-Za-z0-9._-]+|"[A-Za-z0-9._-]+"|\x27[A-Za-z0-9._-]+\x27)$/) {
+            exit 17
+          }
+        }
+      ' "$EF"; then
+        echo "ABORT: non-allowlisted directive, unbalanced quote, backslash escape, or invalid encoding in ${EF}" >&2
+        return 1
+      fi
+    done <<< "$ENV_LIST"
+  fi
+  return 0
+}
+
+# Walks intermediate directories inside ROOT_DIR so no symlink component can escape to host /,
+# and rejects any hierarchical/prefix drop-in directory (e.g. service.d, shaper-.service.d).
+# On Debian 12/13 usrmerge roots, ${PREFIX}/lib is the canonical relative symlink "usr/lib"
+# (strictly contained inside ${PREFIX}/usr/lib); absolute "/usr/lib" or any other target is rejected.
+verify_no_symlink_systemd_tree() {
+  local ROOT_DIR="$1"
+  if [ -L "$ROOT_DIR" ] || [ ! -d "$ROOT_DIR" ]; then
+    echo "ABORT: root path ${ROOT_DIR} is missing, not a directory, or a symlink" >&2
+    return 1
+  fi
+  local PREFIX="${ROOT_DIR%/}" REL="" LIB_TARGET="" SR="" PDIR=""
+  if [ -L "${PREFIX}/lib" ]; then
+    LIB_TARGET="$(readlink "${PREFIX}/lib")" || return 1
+    if [ "$LIB_TARGET" != "usr/lib" ]; then
+      echo "ABORT: non-usrmerge or escaping symlink at ${PREFIX}/lib -> ${LIB_TARGET} (only relative usr/lib allowed)" >&2
+      return 1
+    fi
+  fi
+  for REL in \
+    etc etc/systemd etc/systemd/system etc/systemd/system.control etc/systemd/system.attached \
+    usr usr/local usr/local/lib usr/local/lib/systemd usr/local/lib/systemd/system \
+    usr/lib usr/lib/systemd usr/lib/systemd/system \
+    lib/systemd lib/systemd/system \
+    run run/systemd run/systemd/system run/systemd/system.control run/systemd/transient \
+    run/systemd/generator.early run/systemd/system.attached run/systemd/generator run/systemd/generator.late; do
+    if [ -L "${PREFIX}/${REL}" ]; then
+      echo "ABORT: symlink forbidden on systemd directory component ${PREFIX}/${REL}" >&2
+      return 1
+    fi
+  done
+
+  # Reject top-level or ANY dash-truncated prefix drop-in directory (systemd.unit(5), e.g. service.d,
+  # shaper-.service.d, shaper-funit-.service.d, shaper-funit-build-.service.d, shaper-space-vm@prod-.service.d)
+  # propagating find errors fail-closed.
+  local BAD_PDIRS="" TOP_SYMS="" SUB_SYMS="" SL="" SL_BASE="" CUR_SL="" HOP_TGT="" HOP_BASE="" HOP=0 INST_PART=""
+  for SR in \
+    "${PREFIX}/etc/systemd/system.control" \
+    "${PREFIX}/run/systemd/system.control" \
+    "${PREFIX}/run/systemd/transient" \
+    "${PREFIX}/run/systemd/generator.early" \
+    "${PREFIX}/etc/systemd/system" \
+    "${PREFIX}/etc/systemd/system.attached" \
+    "${PREFIX}/run/systemd/system" \
+    "${PREFIX}/run/systemd/system.attached" \
+    "${PREFIX}/run/systemd/generator" \
+    "${PREFIX}/usr/local/lib/systemd/system" \
+    "${PREFIX}/usr/lib/systemd/system" \
+    "${PREFIX}/lib/systemd/system" \
+    "${PREFIX}/run/systemd/generator.late"; do
+    [ -d "$SR" ] || continue
+    BAD_PDIRS="$(find "$SR" -maxdepth 1 \( -name 'service.d' -o -name 'shaper*-.service.d' -o -name 'shaper*@*-.service.d' \))" || return 1
+    if [ -n "$BAD_PDIRS" ]; then
+      echo "ABORT: hierarchical prefix drop-in directory forbidden under ${SR}: ${BAD_PDIRS}" >&2
+      return 1
+    fi
+    # Reject any top-level unit symlink (alias or /dev/null mask) naming or resolving to a shaper-* unit,
+    # preventing unmodeled alias .service.d drop-in loading or unit masking.
+    TOP_SYMS="$(find "$SR" -maxdepth 1 -type l)" || return 1
+    while IFS= read -r SL; do
+      [ -n "$SL" ] || continue
+      if [[ "$(basename "$SL")" == shaper-* ]]; then
+        echo "ABORT: unit symlink or mask forbidden on shaper unit ${SL}" >&2
+        return 1
+      fi
+      CUR_SL="$SL"
+      HOP=0
+      while [ -L "$CUR_SL" ]; do
+        HOP=$((HOP + 1))
+        if [ "$HOP" -gt 16 ]; then
+          echo "ABORT: symlink loop detected at ${SL}" >&2
+          return 1
+        fi
+        HOP_TGT="$(readlink "$CUR_SL")" || return 1
+        HOP_BASE="$(basename "$HOP_TGT")"
+        if [[ "$HOP_BASE" == shaper-* ]]; then
+          echo "ABORT: systemd unit alias symlink ${SL} -> ${HOP_TGT} targeting shaper unit is forbidden" >&2
+          return 1
+        fi
+        if [[ "$HOP_TGT" == /* ]]; then
+          CUR_SL="${PREFIX}${HOP_TGT}"
+        else
+          CUR_SL="$(dirname "$CUR_SL")/${HOP_TGT}"
+        fi
+      done
+    done <<< "$TOP_SYMS"
+    # Verify any depth-2 .wants/.requires symlinks targeting shaper-* preserve exact canonical unit identity.
+    SUB_SYMS="$(find "$SR" -maxdepth 2 -mindepth 2 -type l)" || return 1
+    while IFS= read -r SL; do
+      [ -n "$SL" ] || continue
+      SL_BASE="$(basename "$SL")"
+      HOP_TGT="$(readlink "$SL")" || return 1
+      HOP_BASE="$(basename "$HOP_TGT")"
+      if [[ "$HOP_BASE" == shaper-* ]] && [ "$SL_BASE" != "$HOP_BASE" ]; then
+        if [ "$HOP_BASE" = "shaper-space-vm@.service" ] && [[ "$SL_BASE" == shaper-space-vm@*.service ]]; then
+          INST_PART="${SL_BASE#shaper-space-vm@}"
+          INST_PART="${INST_PART%.service}"
+          if ! is_valid_vm_instance_name "$INST_PART"; then
+            echo "ABORT: invalid micro-VM instance symlink ${SL} -> ${HOP_TGT}" >&2
+            return 1
+          fi
+        elif [ "$HOP_BASE" = "shaper-fk-host-bridge@.service" ] && [[ "$SL_BASE" == shaper-fk-host-bridge@*.service ]]; then
+          INST_PART="${SL_BASE#shaper-fk-host-bridge@}"
+          INST_PART="${INST_PART%.service}"
+          if ! is_valid_vm_instance_name "$INST_PART"; then
+            echo "ABORT: invalid host-bridge instance symlink ${SL} -> ${HOP_TGT}" >&2
+            return 1
+          fi
+        else
+          echo "ABORT: mismatched .wants/.requires alias symlink ${SL} -> ${HOP_TGT} targeting shaper unit" >&2
+          return 1
+        fi
+      fi
+    done <<< "$SUB_SYMS"
+  done
+  return 0
+}
+
+# Discovers all configured, staged, or active shaper-space-vm@<inst>.service instance names across all 13
+# systemd search roots, auxiliary env dirs, disk artifacts, and live systemd units, rejecting dot-prefixed or malformed identifiers.
+discover_vm_instances_under_root() {
+  local ROOT_DIR="$1"
+  local PREFIX="${ROOT_DIR%/}" SR="" CHUNK="" ACC="" LIST_LIVE="" SORTED="" CAND_INST="" VDIR=""
+  local ALL_SRS=(
+    "${PREFIX}/etc/systemd/system.control"
+    "${PREFIX}/run/systemd/system.control"
+    "${PREFIX}/run/systemd/transient"
+    "${PREFIX}/run/systemd/generator.early"
+    "${PREFIX}/etc/systemd/system"
+    "${PREFIX}/etc/systemd/system.attached"
+    "${PREFIX}/run/systemd/system"
+    "${PREFIX}/run/systemd/system.attached"
+    "${PREFIX}/run/systemd/generator"
+    "${PREFIX}/usr/local/lib/systemd/system"
+    "${PREFIX}/usr/lib/systemd/system"
+  )
+  if [ ! -L "${PREFIX}/lib" ]; then
+    ALL_SRS+=("${PREFIX}/lib/systemd/system")
+  fi
+  ALL_SRS+=("${PREFIX}/run/systemd/generator.late")
+
+  for SR in "${ALL_SRS[@]}"; do
+    [ -d "$SR" ] || continue
+    CHUNK="$(find "$SR" -maxdepth 2 \( -name 'shaper-space-vm@*.service' -o -name 'shaper-space-vm@*.service.d' \) -printf '%f\n')" || {
+      echo "ABORT: find failed scanning systemd search root ${SR}" >&2
+      return 1
+    }
+    if [ -n "$CHUNK" ]; then
+      ACC="${ACC}"$'\n'"$(printf '%s\n' "$CHUNK" | sed -n 's/^shaper-space-vm@\(..*\)\.service\(\.d\)\{0,1\}$/\1/p')"
+    fi
+  done
+
+  if [ -d "${PREFIX}/etc/shaper/vm" ]; then
+    CHUNK="$(find "${PREFIX}/etc/shaper/vm" -maxdepth 1 -mindepth 1 -printf '%f\n')" || {
+      echo "ABORT: find failed scanning ${PREFIX}/etc/shaper/vm" >&2
+      return 1
+    }
+    if [ -n "$CHUNK" ]; then
+      ACC="${ACC}"$'\n'"$CHUNK"
+    fi
+  fi
+
+  if [ -d "$FENCING_DIR" ]; then
+    CHUNK="$(find "$FENCING_DIR" -maxdepth 1 \( -name '*-vm-fencing.ext2' -o -name '*-vm.inflight' -o -name '*-vm.unclean' \) -printf '%f\n')" || {
+      echo "ABORT: find failed scanning fencing directory ${FENCING_DIR}" >&2
+      return 1
+    }
+    if [ -n "$CHUNK" ]; then
+      ACC="${ACC}"$'\n'"$(printf '%s\n' "$CHUNK" | sed -n -e 's/^\(..*\)-vm-fencing\.ext2$/\1/p' -e 's/^\(..*\)-vm\.inflight$/\1/p' -e 's/^\(..*\)-vm\.unclean$/\1/p')"
+    fi
+  fi
+
+  for VDIR in "${VAR_SHAPER_MNT}/vm-images" "${POOL_ROOT}/@var_shaper/vm-images"; do
+    if [ -d "$VDIR" ]; then
+      CHUNK="$(find "$VDIR" -maxdepth 1 -mindepth 1 -printf '%f\n')" || {
+        echo "ABORT: find failed scanning ${VDIR}" >&2
+        return 1
+      }
+      if [ -n "$CHUNK" ]; then
+        ACC="${ACC}"$'\n'"$CHUNK"
+      fi
+    fi
+  done
+
+  if [ "$ROOT_DIR" = "/" ] && [ -d /run/systemd/system ] && [ "${SHAPER_SKIP_LIVE_SYSTEMCTL_CHECK:-0}" != "1" ]; then
+    LIST_LIVE="$(systemctl list-units --all --plain --no-legend 'shaper-space-vm@*.service')" || {
+      echo "ABORT: systemctl list-units failed enumerating shaper-space-vm@*.service" >&2
+      return 1
+    }
+    if [ -n "$LIST_LIVE" ]; then
+      ACC="${ACC}"$'\n'"$(printf '%s\n' "$LIST_LIVE" | awk 'NF > 0 { if ($1 == "●" || $1 == "*" || $1 == "×") print $2; else print $1 }' | sed -n 's/^shaper-space-vm@\(..*\)\.service$/\1/p')"
+    fi
+  fi
+
+  SORTED="$(printf '%s\n' "$ACC" | awk 'NF > 0' | LC_ALL=C sort -u)"
+  while IFS= read -r CAND_INST; do
+    [ -n "$CAND_INST" ] || continue
+    if ! is_valid_vm_instance_name "$CAND_INST"; then
+      echo "ABORT: invalid or dot-prefixed micro-VM instance identifier '${CAND_INST}'" >&2
+      return 1
+    fi
+  done <<< "$SORTED"
+  if [ -n "$SORTED" ]; then
+    printf '%s\n' "$SORTED"
+  fi
+}
+
+# Evaluates the effective INI-section configuration for a single systemd unit across its winning
+# base unit file and all globally basename-sorted *.conf drop-ins across systemd's full unit search
+# path (handling comment lines inside '\' continuations, rejecting UnsetEnvironment/PassEnvironment,
+# rejecting quotes or optional '-' on fencing-floor.env, requiring fencing-floor.env to be the final
+# EnvironmentFile=, pinning exact lifecycle commands, and cross-checking live systemctl show on "/").
+verify_single_unit_fencing_dropin_chain() {
+  local ROOT_DIR="$1" UNIT="$2" REQUIRE_HOST_SERVICE="$3"
+  local PREFIX="${ROOT_DIR%/}"
+  local BASE_FILE="" CAND_BASE=""
+
+  local SEARCH_ROOTS_HIGH_TO_LOW=(
+    "${PREFIX}/etc/systemd/system.control"
+    "${PREFIX}/run/systemd/system.control"
+    "${PREFIX}/run/systemd/transient"
+    "${PREFIX}/run/systemd/generator.early"
+    "${PREFIX}/etc/systemd/system"
+    "${PREFIX}/etc/systemd/system.attached"
+    "${PREFIX}/run/systemd/system"
+    "${PREFIX}/run/systemd/system.attached"
+    "${PREFIX}/run/systemd/generator"
+    "${PREFIX}/usr/local/lib/systemd/system"
+    "${PREFIX}/usr/lib/systemd/system"
+  )
+  if [ ! -L "${PREFIX}/lib" ]; then
+    SEARCH_ROOTS_HIGH_TO_LOW+=("${PREFIX}/lib/systemd/system")
+  fi
+  SEARCH_ROOTS_HIGH_TO_LOW+=("${PREFIX}/run/systemd/generator.late")
+
+  local BASE_CAND_NAMES=("$UNIT")
+  if [[ "$UNIT" == *@*.service ]] && [[ "$UNIT" != *@.service ]]; then
+    BASE_CAND_NAMES=("$UNIT" "${UNIT%%@*}@.service")
+  fi
+
+  local BCN="" SR=""
+  for BCN in "${BASE_CAND_NAMES[@]}"; do
+    for SR in "${SEARCH_ROOTS_HIGH_TO_LOW[@]}"; do
+      CAND_BASE="${SR}/${BCN}"
+      if [ -L "$CAND_BASE" ]; then
+        echo "ABORT: symlink or masked unit forbidden at ${CAND_BASE}" >&2
+        return 1
+      fi
+      if [ -z "$BASE_FILE" ] && [ -e "$CAND_BASE" ]; then
+        verify_systemd_regular_file_meta "$CAND_BASE" || return 1
+        BASE_FILE="$CAND_BASE"
+      fi
+    done
+  done
+
+  local UNIT_PREFIXES=("$UNIT")
+  if [[ "$UNIT" == *@*.service ]] && [[ "$UNIT" != *@.service ]]; then
+    UNIT_PREFIXES=("${UNIT%%@*}@.service" "$UNIT")
+  fi
+
+  local ANY_DROPIN_DIR=0 UP="" DDIR="" ENTRY=""
+  for UP in "${UNIT_PREFIXES[@]}"; do
+    for SR in "${SEARCH_ROOTS_HIGH_TO_LOW[@]}"; do
+      DDIR="${SR}/${UP}.d"
+      if [ -L "$DDIR" ]; then
+        echo "ABORT: symlink forbidden at drop-in directory ${DDIR}" >&2
+        return 1
+      fi
+      if [ -e "$DDIR" ]; then
+        if [ ! -d "$DDIR" ]; then
+          echo "ABORT: ${DDIR} exists and is not a directory" >&2
+          return 1
+        fi
+        ANY_DROPIN_DIR=1
+        local D_ENTRIES="" EBASE=""
+        D_ENTRIES="$(find "$DDIR" -maxdepth 1 -mindepth 1)" || {
+          echo "ABORT: find failed scanning entries inside ${DDIR}" >&2
+          return 1
+        }
+        while IFS= read -r ENTRY; do
+          [ -n "$ENTRY" ] || continue
+          if [ -L "$ENTRY" ]; then
+            echo "ABORT: symlink entry forbidden inside ${DDIR}: ${ENTRY}" >&2
+            return 1
+          fi
+          EBASE="$(basename "$ENTRY")" || return 1
+          if [[ "$EBASE" == .* ]] || [[ ! "$EBASE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.conf$ ]]; then
+            echo "ABORT: hidden dotfile or non-.conf entry forbidden inside ${DDIR}: ${ENTRY}" >&2
+            return 1
+          fi
+          verify_systemd_regular_file_meta "$ENTRY" || return 1
+        done <<< "$D_ENTRIES"
+      fi
+    done
+  done
+
+  if [ "$REQUIRE_HOST_SERVICE" = "2" ]; then
+    if [ -z "$BASE_FILE" ]; then
+      echo "ABORT: mandatory recovery gate unit ${UNIT} missing under ${ROOT_DIR}" >&2
+      return 1
+    fi
+    if [ "$ANY_DROPIN_DIR" -ne 0 ]; then
+      echo "ABORT: drop-in directory forbidden on recovery gate unit ${UNIT} under ${ROOT_DIR}" >&2
+      return 1
+    fi
+    local RECOVER_SHA=""
+    RECOVER_SHA="$(sha256sum "$BASE_FILE" | awk '{print $1}')" || return 1
+    if [ "$RECOVER_SHA" != "7e776445bf16ad5c15c1f69b38e0acc644f3752b2c794d31b2c5574c3f2c4f12" ]; then
+      echo "ABORT: ${BASE_FILE} SHA-256 (${RECOVER_SHA}) deviates from canonical shaper-generation-recover.service" >&2
+      return 1
+    fi
+  elif [ "$REQUIRE_HOST_SERVICE" = "1" ]; then
+    if [ -z "$BASE_FILE" ]; then
+      echo "ABORT: mandatory host unit ${UNIT} missing under ${ROOT_DIR}" >&2
+      return 1
+    fi
+    local REQ_DROPIN="${PREFIX}/etc/systemd/system/${UNIT}.d/10-generation-recover.conf"
+    verify_systemd_regular_file_meta "$REQ_DROPIN" || return 1
+  else
+    if [ -z "$BASE_FILE" ] && [ "$ANY_DROPIN_DIR" -eq 0 ]; then
+      return 2
+    fi
+    if [ -z "$BASE_FILE" ]; then
+      echo "ABORT: orphan drop-in directory without base unit for ${UNIT} under ${ROOT_DIR}" >&2
+      return 1
+    fi
+  fi
+
+  local EFFECTIVE_FILES=("$BASE_FILE")
+
+  # Canonical micro-VM lifecycle directives (exact character-for-character template strings).
+  local CANON_VM_PRE1="/usr/local/sbin/shaper-btrfs-generation-switch --verify-vm-instance %i"
+  local CANON_VM_PRE2='/bin/sh -eu -c '\''umask 0077; install -d -m 0750 -o 0 -g 1000 /var/lib/shaper-fencing; INF="/var/lib/shaper-fencing/%i-vm.inflight"; UNC="/var/lib/shaper-fencing/%i-vm.unclean"; if [ -L "$INF" ] || [ -L "$UNC" ]; then echo "ERROR: symlink marker forbidden in /var/lib/shaper-fencing" >&2; exit 1; fi; if [ -e "$UNC" ] || [ -e "$INF" ]; then if [ ! -e "$UNC" ]; then TMP="$(mktemp /var/lib/shaper-fencing/.%i-vm.unclean.XXXXXX)"; echo "unclean_detected_boot_id=$(cat /proc/sys/kernel/random/boot_id)" > "$TMP"; chmod 0600 "$TMP"; sync -f "$TMP"; mv -fT "$TMP" "$UNC"; sync -f /var/lib/shaper-fencing; fi; echo "ERROR: unreconciled prior micro-VM crash/inflight state ($INF / $UNC); refusing rw ext2 mount" >&2; exit 1; fi; TMP="$(mktemp /var/lib/shaper-fencing/.%i-vm.inflight.XXXXXX)"; echo "inflight_boot_id=$(cat /proc/sys/kernel/random/boot_id)" > "$TMP"; chmod 0600 "$TMP"; sync -f "$TMP"; mv -fT "$TMP" "$INF"; sync -f /var/lib/shaper-fencing'\'''
+  local CANON_VM_PRE3="/bin/mkdir -p /var/log/shaper"
+  local CANON_VM_PRE4="/bin/rm -f /var/log/shaper/%i-vm-daemon-vc.log /var/log/shaper/%i-vm-daemon-earlycon.log"
+  local CANON_VM_START='/bin/sh -eu -c '\''exec /usr/bin/qemu-system-x86_64 -accel kvm -cpu host,+x2apic -smp 2 -m 2048 -machine microvm,rtc=on -nodefaults -no-user-config -nographic -no-reboot -serial file:/var/log/shaper/%i-vm-daemon-earlycon.log -device virtio-serial-device -chardev file,id=vc0,path=/var/log/shaper/%i-vm-daemon-vc.log -device virtconsole,chardev=vc0 -drive if=none,format=raw,id=x0,file=/var/lib/shaper/vm-images/%i/shaper-state.ext2 -device virtio-blk-device,drive=x0,serial=vshaper -drive if=none,format=raw,id=x1,file=/var/lib/shaper-fencing/%i-vm-fencing.ext2 -device virtio-blk-device,drive=x1,serial=vfencing -device "vhost-vsock-device,guest-cid=${SHAPER_VM_GUEST_CID}" -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel /var/lib/shaper/vm-images/%i/shaper-framekernel.elf -initrd /var/lib/shaper/vm-images/%i/initramfs.cpio.gz -append "console=hvc0 loglevel=error shaper.mode=daemon shaper.manifest=/etc/shaper/manifest.json shaper.state_dev=/dev/vda shaper.fencing_dev=/dev/vdb shaper.min_fencing_epoch=${SHAPER_FENCING_EPOCH} shaper.vsock_port=${SHAPER_VM_VSOCK_PORT} shaper.vsock_key_file=/var/lib/shaper/.vsock_bridge.key shaper.run_id=${SHAPER_VM_RUN_ID}" < /dev/null'\'''
+  local CANON_VM_STOP='/bin/sh -eu -c '\''INF="/var/lib/shaper-fencing/%i-vm.inflight"; UNC="/var/lib/shaper-fencing/%i-vm.unclean"; if [ -L "$INF" ] || [ -L "$UNC" ] || [ -e "$UNC" ]; then echo "ERROR: symlink or pre-existing unclean marker on ExecStop; keeping markers" >&2; exit 1; fi; if [ -z "${MAINPID:-}" ] || ! kill -0 "$MAINPID" 2>/dev/null; then echo "ERROR: MAINPID absent or already dead on ExecStop; keeping inflight marker" >&2; exit 1; fi; /usr/local/sbin/shaper-fk-host-bridge --vsock-graceful-poweroff "${SHAPER_VM_GUEST_CID}" "${SHAPER_VM_VSOCK_PORT}" --bridge-key-file /etc/shaper/vm/%i/vsock_bridge.key; i=0; while kill -0 "$MAINPID" 2>/dev/null; do i=$((i + 1)); if [ "$i" -ge 200 ]; then echo "ERROR: QEMU MAINPID=$MAINPID did not exit cleanly within 10s after post-umount graceful_poweroff" >&2; exit 1; fi; sleep 0.05; done; if ! grep -Fq "[SHAPER-FK-DAEMON-STOP] {" /var/log/shaper/%i-vm-daemon-vc.log; then echo "ERROR: missing SHAPER-FK-DAEMON-STOP in vc log; keeping inflight marker" >&2; exit 1; fi; if ! grep -F "[SHAPER-FK-DAEMON-STOP] {" /var/log/shaper/%i-vm-daemon-vc.log | tail -n 1 | cut -d" " -f2- | jq -e ".clean_unmount == true and (.fencing_dev == null or .clean_fencing_unmount == true)" >/dev/null 2>&1; then echo "ERROR: clean_unmount not verified in vc log; keeping inflight marker" >&2; exit 1; fi; rm -f "$INF" && sync -f /var/lib/shaper-fencing'\'''
+  local CANON_VM_POST='/bin/sh -eu -c '\''case "%i" in ""|.*|-*|_*|*[!A-Za-z0-9._-]*) exit 1 ;; esac; umask 0077; install -d -m 0750 -o 0 -g 1000 /var/lib/shaper-fencing; INF="/var/lib/shaper-fencing/%i-vm.inflight"; UNC="/var/lib/shaper-fencing/%i-vm.unclean"; if [ -L "$INF" ] || [ -L "$UNC" ]; then exit 1; fi; if [ "${SERVICE_RESULT:-}" = "success" ] && [ "${EXIT_CODE:-}" = "exited" ] && [ "${EXIT_STATUS:-}" = "33" ] && [ ! -e "$INF" ] && [ ! -e "$UNC" ]; then exit 0; fi; if [ ! -e "$UNC" ]; then TMP="$(mktemp /var/lib/shaper-fencing/.%i-vm.unclean.XXXXXX)"; echo "unclean_stop_result=${SERVICE_RESULT:-unknown} exit_code=${EXIT_CODE:-unknown} exit_status=${EXIT_STATUS:-unknown}" > "$TMP"; chmod 0600 "$TMP"; sync -f "$TMP"; mv -fT "$TMP" "$UNC"; sync -f /var/lib/shaper-fencing; fi'\'''
+
+  # Exact systemd v257 dropin.c / conf-files.c resolution: iterate search roots from highest to lowest
+  # priority outer, and within each search root check instance@<inst>.service.d before template@.service.d
+  # inner; the first file found for a given basename wins and masks lower-priority/template files.
+  local SPEC_TO_GEN_PREFIXES=("$UNIT")
+  if [[ "$UNIT" == *@*.service ]] && [[ "$UNIT" != *@.service ]]; then
+    SPEC_TO_GEN_PREFIXES=("$UNIT" "${UNIT%%@*}@.service")
+  fi
+  local RAW_BNAMES="" BN_CHUNK="" ALL_BASENAMES="" BNAME="" WIN_CONF=""
+  for SR in "${SEARCH_ROOTS_HIGH_TO_LOW[@]}"; do
+    for UP in "${SPEC_TO_GEN_PREFIXES[@]}"; do
+      DDIR="${SR}/${UP}.d"
+      if [ -d "$DDIR" ]; then
+        BN_CHUNK="$(find "$DDIR" -maxdepth 1 -mindepth 1 -type f ! -name '.*' -name '*.conf' -printf '%f\n')" || return 1
+        if [ -n "$BN_CHUNK" ]; then
+          RAW_BNAMES="${RAW_BNAMES}"$'\n'"$BN_CHUNK"
+        fi
+      fi
+    done
+  done
+  ALL_BASENAMES="$(printf '%s\n' "$RAW_BNAMES" | awk 'NF > 0' | LC_ALL=C sort -u)"
+  while IFS= read -r BNAME; do
+    [ -n "$BNAME" ] || continue
+    WIN_CONF=""
+    for SR in "${SEARCH_ROOTS_HIGH_TO_LOW[@]}"; do
+      for UP in "${SPEC_TO_GEN_PREFIXES[@]}"; do
+        if [ -f "${SR}/${UP}.d/${BNAME}" ]; then
+          WIN_CONF="${SR}/${UP}.d/${BNAME}"
+          break 2
+        fi
+      done
+    done
+    if [ -n "$WIN_CONF" ]; then
+      EFFECTIVE_FILES+=("$WIN_CONF")
+    fi
+  done <<< "$ALL_BASENAMES"
+
+  if [ "${#EFFECTIVE_FILES[@]}" -eq 0 ]; then
+    echo "ABORT: no effective systemd files resolved for ${UNIT} under ${ROOT_DIR}" >&2
+    return 1
+  fi
+
+  LC_ALL=C awk -v unit_name="$UNIT" '
+    function abort_awk(code, msg) {
+      err_code = code
+      print msg > "/dev/stderr"
+      exit code
+    }
+    BEGIN {
+      err_code = 0
+      file_idx = 0
+      sec = ""
+      cont = ""
+      has_floor = 0
+      has_req = 0
+      has_after = 0
+      svc_type = ""
+      remain_exit = ""
+      succ_cnt = 0
+      succ_status = ""
+      kill_mode = ""
+      kill_sig = ""
+      hw_file = ""
+      bstate1 = ""
+      bstate2 = ""
+      v_strict = ""
+      v_sock = ""
+      db_sock = ""
+      v_db_user = ""
+      v_db_name = ""
+      b_role_map = ""
+      b_sock = ""
+      b_nosav = ""
+      tmpfs_val = ""
+      pre_cnt = 0
+      execstart_cnt = 0
+      last_execstart = ""
+      startpost_cnt = 0
+      last_startpost = ""
+      reload_cnt = 0
+      stop_cnt = 0
+      last_stop = ""
+      post_cnt = 0
+      last_post = ""
+      vm_inst = ""
+      is_vm_unit = 0
+      if (unit_name ~ /^shaper-space-vm@.*\.service$/) {
+        is_vm_unit = 1
+        vm_inst = unit_name
+        sub(/^shaper-space-vm@/, "", vm_inst)
+        sub(/\.service$/, "", vm_inst)
+        if (vm_inst != "" && vm_inst !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) {
+          abort_awk(17, "ABORT: invalid or dot-prefixed micro-VM instance in unit name (" unit_name ")")
+        }
+      }
+      exp_vault_pre1 = "/bin/rm -f /run/shaper/vault.sock"
+      exp_vault_startpost = "/bin/sh -eu -c \x27i=0; while [ \"$i\" -lt 40 ]; do [ -S /run/shaper/vault.sock ] && break; i=$((i + 1)); sleep 0.05; done; [ -S /run/shaper/vault.sock ]; chgrp 1000 /run/shaper/vault.sock && chmod 0660 /run/shaper/vault.sock\x27"
+      exp_broker_pre1 = "/bin/mkdir -p /run/shaper_broker/nosav"
+      exp_broker_pre2 = "/bin/rm -f /run/shaper_broker/build.sock"
+      exp_broker_pre3 = "+/usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock"
+      exp_broker_startpost = "+/bin/sh -eu -c \x27i=0; while [ \"$i\" -lt 40 ]; do [ -S /run/shaper_broker/build.sock ] && break; i=$((i + 1)); sleep 0.05; done; [ -S /run/shaper_broker/build.sock ]; chgrp 1000 /run/shaper_broker/build.sock && chmod 0660 /run/shaper_broker/build.sock && /usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock && /usr/bin/nsenter -t 1 -m -- /bin/ln /run/shaper_broker/build.sock /run/shaper/build.sock\x27"
+      exp_broker_post = "+/usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock"
+      exp_vm_pre1 = "/usr/local/sbin/shaper-btrfs-generation-switch --verify-vm-instance %i"
+      exp_vm_pre2 = "/bin/sh -eu -c \x27umask 0077; install -d -m 0750 -o 0 -g 1000 /var/lib/shaper-fencing; INF=\"/var/lib/shaper-fencing/%i-vm.inflight\"; UNC=\"/var/lib/shaper-fencing/%i-vm.unclean\"; if [ -L \"$INF\" ] || [ -L \"$UNC\" ]; then echo \"ERROR: symlink marker forbidden in /var/lib/shaper-fencing\" >&2; exit 1; fi; if [ -e \"$UNC\" ] || [ -e \"$INF\" ]; then if [ ! -e \"$UNC\" ]; then TMP=\"$(mktemp /var/lib/shaper-fencing/.%i-vm.unclean.XXXXXX)\"; echo \"unclean_detected_boot_id=$(cat /proc/sys/kernel/random/boot_id)\" > \"$TMP\"; chmod 0600 \"$TMP\"; sync -f \"$TMP\"; mv -fT \"$TMP\" \"$UNC\"; sync -f /var/lib/shaper-fencing; fi; echo \"ERROR: unreconciled prior micro-VM crash/inflight state ($INF / $UNC); refusing rw ext2 mount\" >&2; exit 1; fi; TMP=\"$(mktemp /var/lib/shaper-fencing/.%i-vm.inflight.XXXXXX)\"; echo \"inflight_boot_id=$(cat /proc/sys/kernel/random/boot_id)\" > \"$TMP\"; chmod 0600 \"$TMP\"; sync -f \"$TMP\"; mv -fT \"$TMP\" \"$INF\"; sync -f /var/lib/shaper-fencing\x27"
+      exp_vm_pre3 = "/bin/mkdir -p /var/log/shaper"
+      exp_vm_pre4 = "/bin/rm -f /var/log/shaper/%i-vm-daemon-vc.log /var/log/shaper/%i-vm-daemon-earlycon.log"
+      exp_vm_start = "/bin/sh -eu -c \x27exec /usr/bin/qemu-system-x86_64 -accel kvm -cpu host,+x2apic -smp 2 -m 2048 -machine microvm,rtc=on -nodefaults -no-user-config -nographic -no-reboot -serial file:/var/log/shaper/%i-vm-daemon-earlycon.log -device virtio-serial-device -chardev file,id=vc0,path=/var/log/shaper/%i-vm-daemon-vc.log -device virtconsole,chardev=vc0 -drive if=none,format=raw,id=x0,file=/var/lib/shaper/vm-images/%i/shaper-state.ext2 -device virtio-blk-device,drive=x0,serial=vshaper -drive if=none,format=raw,id=x1,file=/var/lib/shaper-fencing/%i-vm-fencing.ext2 -device virtio-blk-device,drive=x1,serial=vfencing -device \"vhost-vsock-device,guest-cid=${SHAPER_VM_GUEST_CID}\" -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel /var/lib/shaper/vm-images/%i/shaper-framekernel.elf -initrd /var/lib/shaper/vm-images/%i/initramfs.cpio.gz -append \"console=hvc0 loglevel=error shaper.mode=daemon shaper.manifest=/etc/shaper/manifest.json shaper.state_dev=/dev/vda shaper.fencing_dev=/dev/vdb shaper.min_fencing_epoch=${SHAPER_FENCING_EPOCH} shaper.vsock_port=${SHAPER_VM_VSOCK_PORT} shaper.vsock_key_file=/var/lib/shaper/.vsock_bridge.key shaper.run_id=${SHAPER_VM_RUN_ID}\" < /dev/null\x27"
+      exp_vm_stop = "/bin/sh -eu -c \x27INF=\"/var/lib/shaper-fencing/%i-vm.inflight\"; UNC=\"/var/lib/shaper-fencing/%i-vm.unclean\"; if [ -L \"$INF\" ] || [ -L \"$UNC\" ] || [ -e \"$UNC\" ]; then echo \"ERROR: symlink or pre-existing unclean marker on ExecStop; keeping markers\" >&2; exit 1; fi; if [ -z \"${MAINPID:-}\" ] || ! kill -0 \"$MAINPID\" 2>/dev/null; then echo \"ERROR: MAINPID absent or already dead on ExecStop; keeping inflight marker\" >&2; exit 1; fi; /usr/local/sbin/shaper-fk-host-bridge --vsock-graceful-poweroff \"${SHAPER_VM_GUEST_CID}\" \"${SHAPER_VM_VSOCK_PORT}\" --bridge-key-file /etc/shaper/vm/%i/vsock_bridge.key; i=0; while kill -0 \"$MAINPID\" 2>/dev/null; do i=$((i + 1)); if [ \"$i\" -ge 200 ]; then echo \"ERROR: QEMU MAINPID=$MAINPID did not exit cleanly within 10s after post-umount graceful_poweroff\" >&2; exit 1; fi; sleep 0.05; done; if ! grep -Fq \"[SHAPER-FK-DAEMON-STOP] {\" /var/log/shaper/%i-vm-daemon-vc.log; then echo \"ERROR: missing SHAPER-FK-DAEMON-STOP in vc log; keeping inflight marker\" >&2; exit 1; fi; if ! grep -F \"[SHAPER-FK-DAEMON-STOP] {\" /var/log/shaper/%i-vm-daemon-vc.log | tail -n 1 | cut -d\" \" -f2- | jq -e \".clean_unmount == true and (.fencing_dev == null or .clean_fencing_unmount == true)\" >/dev/null 2>&1; then echo \"ERROR: clean_unmount not verified in vc log; keeping inflight marker\" >&2; exit 1; fi; rm -f \"$INF\" && sync -f /var/lib/shaper-fencing\x27"
+      exp_vm_post = "/bin/sh -eu -c \x27case \"%i\" in \"\"|.*|-*|_*|*[!A-Za-z0-9._-]*) exit 1 ;; esac; umask 0077; install -d -m 0750 -o 0 -g 1000 /var/lib/shaper-fencing; INF=\"/var/lib/shaper-fencing/%i-vm.inflight\"; UNC=\"/var/lib/shaper-fencing/%i-vm.unclean\"; if [ -L \"$INF\" ] || [ -L \"$UNC\" ]; then exit 1; fi; if [ \"${SERVICE_RESULT:-}\" = \"success\" ] && [ \"${EXIT_CODE:-}\" = \"exited\" ] && [ \"${EXIT_STATUS:-}\" = \"33\" ] && [ ! -e \"$INF\" ] && [ ! -e \"$UNC\" ]; then exit 0; fi; if [ ! -e \"$UNC\" ]; then TMP=\"$(mktemp /var/lib/shaper-fencing/.%i-vm.unclean.XXXXXX)\"; echo \"unclean_stop_result=${SERVICE_RESULT:-unknown} exit_code=${EXIT_CODE:-unknown} exit_status=${EXIT_STATUS:-unknown}\" > \"$TMP\"; chmod 0600 \"$TMP\"; sync -f \"$TMP\"; mv -fT \"$TMP\" \"$UNC\"; sync -f /var/lib/shaper-fencing; fi\x27"
+    }
+    FNR == 1 {
+      if (err_code != 0) exit err_code
+      if (cont != "") {
+        line = cont
+        cont = ""
+        process_line(line)
+      }
+      file_idx++
+      sec = ""
+    }
+    function trim(s) {
+      sub(/^[ \t]+/, "", s)
+      sub(/[ \t]+$/, "", s)
+      return s
+    }
+    function unquote(s,    fc, lc) {
+      s = trim(s)
+      if (length(s) >= 2) {
+        fc = substr(s, 1, 1)
+        lc = substr(s, length(s), 1)
+        if ((fc == "\"" && lc == "\"") || (fc == "\x27" && lc == "\x27")) {
+          s = substr(s, 2, length(s) - 2)
+        }
+      }
+      return trim(s)
+    }
+    function has_odd_trailing_backslash(s,    n, cnt) {
+      cnt = 0
+      n = length(s)
+      while (n >= 1 && substr(s, n, 1) == "\\") {
+        cnt++
+        n--
+      }
+      return (cnt % 2) == 1
+    }
+    function has_token(rhs, target,    n, arr, i) {
+      n = split(rhs, arr, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (unquote(arr[i]) == target) {
+          return 1
+        }
+      }
+      return 0
+    }
+    function only_recover_tokens(rhs,    n, arr, i) {
+      n = split(rhs, arr, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (unquote(arr[i]) != "shaper-generation-recover.service") {
+          return 0
+        }
+      }
+      return n >= 1
+    }
+    function inst_sub(tpl, inst,    out) {
+      out = tpl
+      gsub(/%i/, inst, out)
+      return out
+    }
+    function matches_tpl_or_inst(actual, tpl, inst) {
+      if (actual == tpl) return 1
+      if (inst != "" && actual == inst_sub(tpl, inst)) return 1
+      return 0
+    }
+    function process_line(raw,    s, eq, key, rhs, n_env, env_arr, ei, etok, eeq, ekey, eval_v, allowed_inst_env, base_ok) {
+      s = trim(raw)
+      if (s == "" || substr(s, 1, 1) == "#" || substr(s, 1, 1) == ";") {
+        return
+      }
+      if (index(s, "\\") > 0) {
+        abort_awk(18, "ABORT: backslash escape or double-backslash forbidden in systemd directive (" FILENAME ")")
+      }
+      if (s ~ /^\[[^]]+\]$/) {
+        sec = s
+        if (file_idx == 1 && sec != "[Unit]" && sec != "[Service]" && sec != "[Install]") {
+          abort_awk(19, "ABORT: section " sec " forbidden in base unit (" FILENAME ")")
+        }
+        if (file_idx > 1 && sec != "[Unit]" && sec != "[Service]") {
+          abort_awk(19, "ABORT: section " sec " forbidden inside drop-in (" FILENAME ")")
+        }
+        return
+      }
+      eq = index(s, "=")
+      if (eq == 0) {
+        abort_awk(19, "ABORT: malformed directive without = in " FILENAME)
+      }
+      key = trim(substr(s, 1, eq - 1))
+      rhs = trim(substr(s, eq + 1))
+      if (sec == "") {
+        abort_awk(19, "ABORT: directive outside section in " FILENAME)
+      }
+      if (key == "Alias") {
+        abort_awk(19, "ABORT: Alias directive forbidden in shaper unit (" FILENAME ")")
+      }
+      if (key == "UnsetEnvironment") {
+        abort_awk(15, "ABORT: UnsetEnvironment forbidden in shaper unit (" FILENAME ")")
+      }
+      if (key == "PassEnvironment") {
+        abort_awk(15, "ABORT: PassEnvironment forbidden in shaper unit (" FILENAME ")")
+      }
+      if (file_idx == 1) {
+        if (sec == "[Install]") {
+          if (key != "WantedBy" || unquote(rhs) != "multi-user.target") {
+            abort_awk(19, "ABORT: non-canonical [Install] directive " key "=" rhs " in " FILENAME)
+          }
+          return
+        }
+        if (sec == "[Unit]") {
+          base_ok = 0
+          if (unit_name == "shaper-generation-recover.service") {
+            if (key == "Description" || (key == "DefaultDependencies" && unquote(rhs) == "no") || (key == "After" && unquote(rhs) == "local-fs.target") || key == "Before") base_ok = 1
+          } else if (is_vm_unit == 1) {
+            if (key == "Description" || key == "After" || key == "Requires" || (key == "StartLimitIntervalSec" && unquote(rhs) == "30") || (key == "StartLimitBurst" && unquote(rhs) == "3")) base_ok = 1
+          } else {
+            if (key == "Description" || key == "After" || key == "Requires") base_ok = 1
+          }
+          if (base_ok == 0) {
+            abort_awk(19, "ABORT: non-allowlisted base [Unit] directive " key " (conditions/asserts forbidden) in " FILENAME)
+          }
+        } else if (sec == "[Service]") {
+          base_ok = 0
+          if (unit_name == "shaper-generation-recover.service") {
+            if (key == "Type" || key == "RemainAfterExit" || key == "ExecStart") base_ok = 1
+          } else if (unit_name == "shaper-funit-vault.service") {
+            if (key == "Type" || key == "Environment" || key == "EnvironmentFile" || key == "ExecStartPre" || key == "ExecStart" || key == "ExecStartPost" || key == "Restart" || key == "RestartSec") base_ok = 1
+          } else if (unit_name == "shaper-funit-build-broker.service") {
+            if (key == "Type" || (key == "TemporaryFileSystem" && unquote(rhs) == "/run/shaper:mode=1770,uid=0,gid=1000") || (key == "InaccessiblePaths" && unquote(rhs) == "-/run/podman -/var/run/podman -/var/run/docker.sock") || key == "Environment" || key == "EnvironmentFile" || key == "ExecStartPre" || key == "ExecStart" || key == "ExecStartPost" || key == "ExecStopPost" || key == "Restart" || key == "RestartSec") base_ok = 1
+          } else if (is_vm_unit == 1) {
+            if (key == "Type" || key == "Environment" || key == "EnvironmentFile" || key == "ExecStartPre" || key == "ExecStart" || key == "ExecStop" || key == "ExecStopPost" || key == "SuccessExitStatus" || key == "KillMode" || key == "KillSignal" || key == "TimeoutStopSec" || key == "Restart" || key == "RestartSec") base_ok = 1
+          }
+          if (base_ok == 0) {
+            abort_awk(19, "ABORT: non-allowlisted base [Service] directive " key " in " FILENAME)
+          }
+        }
+      } else {
+        if (unit_name == "shaper-generation-recover.service") {
+          abort_awk(19, "ABORT: drop-in directives forbidden on shaper-generation-recover.service (" FILENAME ")")
+        }
+        if (sec == "[Unit]") {
+          if (key != "Description" && key != "Requires" && key != "After") {
+            abort_awk(19, "ABORT: non-allowlisted [Unit] drop-in directive " key " in " FILENAME)
+          }
+          if ((key == "Requires" || key == "After") && rhs != "" && unquote(rhs) != "" && !only_recover_tokens(rhs)) {
+            abort_awk(19, "ABORT: drop-in [Unit] " key " may only reference shaper-generation-recover.service in " FILENAME)
+          }
+        } else if (sec == "[Service]") {
+          if (key != "EnvironmentFile" && key != "Environment") {
+            abort_awk(19, "ABORT: non-allowlisted [Service] drop-in directive " key " (lifecycle/confinement override forbidden) in " FILENAME)
+          }
+        } else {
+          abort_awk(19, "ABORT: directive outside [Unit]/[Service] in drop-in " FILENAME)
+        }
+      }
+      if (sec == "[Service]" && key == "Type") {
+        svc_type = unquote(rhs)
+        return
+      }
+      if (sec == "[Service]" && key == "RemainAfterExit") {
+        remain_exit = unquote(rhs)
+        return
+      }
+      if (sec == "[Service]" && key == "SuccessExitStatus") {
+        if (rhs == "" || unquote(rhs) == "") {
+          succ_cnt = 0
+          succ_status = ""
+        } else {
+          succ_cnt++
+          succ_status = (succ_cnt == 1 ? unquote(rhs) : succ_status " " unquote(rhs))
+        }
+        return
+      }
+      if (sec == "[Service]" && key == "KillMode") {
+        kill_mode = unquote(rhs)
+        return
+      }
+      if (sec == "[Service]" && key == "KillSignal") {
+        kill_sig = unquote(rhs)
+        return
+      }
+      if (sec == "[Service]" && key == "TemporaryFileSystem") {
+        tmpfs_val = unquote(rhs)
+        return
+      }
+      if (key == "Environment") {
+        if (sec != "[Service]") {
+          abort_awk(11, "ABORT: Environment outside [Service] in " FILENAME)
+        }
+        if (rhs == "") {
+          if (file_idx > 1) {
+            abort_awk(17, "ABORT: bare Environment= reset forbidden inside drop-in " FILENAME)
+          }
+          hw_file = ""
+          bstate1 = ""
+          bstate2 = ""
+          v_strict = ""
+          v_sock = ""
+          db_sock = ""
+          v_db_user = ""
+          v_db_name = ""
+          b_role_map = ""
+          b_sock = ""
+          b_nosav = ""
+          return
+        }
+        n_env = split(rhs, env_arr, /[ \t]+/)
+        for (ei = 1; ei <= n_env; ei++) {
+          etok = unquote(env_arr[ei])
+          if (etok !~ /^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.:,\/-]+$/) {
+            abort_awk(17, "ABORT: malformed or non-canonical Environment token (" env_arr[ei] ") in " FILENAME)
+          }
+          eeq = index(etok, "=")
+          ekey = substr(etok, 1, eeq - 1)
+          eval_v = substr(etok, eeq + 1)
+          if (ekey == "SHAPER_VM_STATE_DISK" || ekey == "SHAPER_VM_FENCING_DISK") {
+            abort_awk(17, "ABORT: SHAPER_VM_STATE_DISK / SHAPER_VM_FENCING_DISK override forbidden in " FILENAME)
+          }
+          if (file_idx > 1 && ekey == "SHAPER_FENCING_EPOCH") {
+            abort_awk(17, "ABORT: SHAPER_FENCING_EPOCH override inside drop-in Environment= forbidden in " FILENAME)
+          }
+          if (ekey == "SHAPER_FENCING_EPOCH" && eval_v !~ /^[1-9][0-9]{0,19}$/) {
+            abort_awk(17, "ABORT: non-positive or malformed SHAPER_FENCING_EPOCH (" eval_v ") in " FILENAME)
+          }
+          if ((ekey == "SHAPER_VM_GUEST_CID" || ekey == "SHAPER_VM_VSOCK_PORT") && eval_v !~ /^[1-9][0-9]{0,8}$/) {
+            abort_awk(17, "ABORT: malformed " ekey " (" eval_v ") in " FILENAME)
+          }
+          if (ekey == "SHAPER_VM_RUN_ID" && eval_v !~ /^[A-Za-z0-9._-]+$/) {
+            abort_awk(17, "ABORT: malformed SHAPER_VM_RUN_ID (" eval_v ") in " FILENAME)
+          }
+          if (is_vm_unit == 1 && ekey != "SHAPER_VM_RUN_ID" && ekey != "SHAPER_VM_GUEST_CID" && ekey != "SHAPER_VM_VSOCK_PORT" && ekey != "SHAPER_FENCING_EPOCH") {
+            abort_awk(17, "ABORT: non-allowlisted micro-VM Environment variable (" ekey ") in " FILENAME)
+          }
+          if (unit_name == "shaper-funit-vault.service") {
+            if (ekey != "VAULT_STRICT_MULTI_UID" && ekey != "VAULT_SOCKET" && ekey != "DB_SOCKET" && ekey != "VAULT_DB_USER" && ekey != "VAULT_DB_NAME" && ekey != "SHAPER_FENCING_EPOCH" && ekey != "SHAPER_FENCING_HIGHWATER_FILE" && ekey != "SHAPER_DRAIN_TIMEOUT_MS") {
+              abort_awk(17, "ABORT: non-allowlisted shaper-funit-vault Environment variable (" ekey ") in " FILENAME)
+            }
+            if (ekey == "VAULT_STRICT_MULTI_UID") {
+              if (eval_v != "1") abort_awk(17, "ABORT: VAULT_STRICT_MULTI_UID must be 1 in " FILENAME)
+              v_strict = eval_v
+            } else if (ekey == "VAULT_SOCKET") {
+              if (eval_v != "/run/shaper/vault.sock") abort_awk(17, "ABORT: non-canonical VAULT_SOCKET (" eval_v ") in " FILENAME)
+              v_sock = eval_v
+            } else if (ekey == "DB_SOCKET") {
+              if (eval_v != "/run/mysqld/mysqld.sock") abort_awk(17, "ABORT: non-canonical DB_SOCKET (" eval_v ") in " FILENAME)
+              db_sock = eval_v
+            } else if (ekey == "VAULT_DB_USER") {
+              if (eval_v != "root") abort_awk(17, "ABORT: non-canonical VAULT_DB_USER (" eval_v ") in " FILENAME)
+              v_db_user = eval_v
+            } else if (ekey == "VAULT_DB_NAME") {
+              if (eval_v != "vault") abort_awk(17, "ABORT: non-canonical VAULT_DB_NAME (" eval_v ") in " FILENAME)
+              v_db_name = eval_v
+            } else if (ekey == "SHAPER_DRAIN_TIMEOUT_MS" && eval_v !~ /^[1-9][0-9]{0,5}$/) {
+              abort_awk(17, "ABORT: malformed SHAPER_DRAIN_TIMEOUT_MS (" eval_v ") in " FILENAME)
+            }
+          } else if (unit_name == "shaper-funit-build-broker.service") {
+            if (ekey != "BUILD_BROKER_SOCKET" && ekey != "BUILD_BROKER_NOSAV_DIR" && ekey != "BUILD_BROKER_STATE_DIR" && ekey != "SHAPER_BROKER_STATE_DIR" && ekey != "BUILD_BROKER_UID_ROLE_MAP" && ekey != "SHAPER_FENCING_EPOCH" && ekey != "SHAPER_FENCING_HIGHWATER_FILE" && ekey != "SHAPER_DRAIN_TIMEOUT_MS") {
+              abort_awk(17, "ABORT: non-allowlisted shaper-funit-build-broker Environment variable (" ekey ") in " FILENAME)
+            }
+            if (ekey == "BUILD_BROKER_UID_ROLE_MAP") {
+              if (eval_v != "0:root-steward,1005:ramure-engine") abort_awk(17, "ABORT: non-canonical BUILD_BROKER_UID_ROLE_MAP (" eval_v ") in " FILENAME)
+              b_role_map = eval_v
+            } else if (ekey == "BUILD_BROKER_SOCKET") {
+              if (eval_v != "/run/shaper_broker/build.sock") abort_awk(17, "ABORT: non-canonical BUILD_BROKER_SOCKET (" eval_v ") in " FILENAME)
+              b_sock = eval_v
+            } else if (ekey == "BUILD_BROKER_NOSAV_DIR") {
+              if (eval_v != "/run/shaper_broker/nosav") abort_awk(17, "ABORT: non-canonical BUILD_BROKER_NOSAV_DIR (" eval_v ") in " FILENAME)
+              b_nosav = eval_v
+            } else if (ekey == "SHAPER_DRAIN_TIMEOUT_MS" && eval_v !~ /^[1-9][0-9]{0,5}$/) {
+              abort_awk(17, "ABORT: malformed SHAPER_DRAIN_TIMEOUT_MS (" eval_v ") in " FILENAME)
+            }
+          }
+          if (ekey == "SHAPER_FENCING_HIGHWATER_FILE") {
+            hw_file = eval_v
+          } else if (ekey == "BUILD_BROKER_STATE_DIR") {
+            bstate1 = eval_v
+          } else if (ekey == "SHAPER_BROKER_STATE_DIR") {
+            bstate2 = eval_v
+          }
+        }
+        return
+      }
+      if (key == "ExecStartPre") {
+        if (sec != "[Service]") abort_awk(11, "ABORT: ExecStartPre outside [Service] in " FILENAME)
+        if (rhs == "" || unquote(rhs) == "") {
+          pre_cnt = 0
+          delete pre_arr
+        } else {
+          pre_cnt++
+          pre_arr[pre_cnt] = rhs
+        }
+        return
+      }
+      if (key == "ExecStart") {
+        if (sec != "[Service]") {
+          abort_awk(11, "ABORT: ExecStart outside [Service] in " FILENAME)
+        }
+        if (rhs == "" || unquote(rhs) == "") {
+          execstart_cnt = 0
+          last_execstart = ""
+        } else {
+          execstart_cnt++
+          last_execstart = rhs
+        }
+        return
+      }
+      if (key == "ExecStartPost") {
+        if (sec != "[Service]") abort_awk(11, "ABORT: ExecStartPost outside [Service] in " FILENAME)
+        if (rhs == "" || unquote(rhs) == "") {
+          startpost_cnt = 0
+          last_startpost = ""
+        } else {
+          startpost_cnt++
+          last_startpost = rhs
+        }
+        return
+      }
+      if (key == "ExecReload") {
+        if (sec != "[Service]") abort_awk(11, "ABORT: ExecReload outside [Service] in " FILENAME)
+        if (rhs == "" || unquote(rhs) == "") reload_cnt = 0; else reload_cnt++
+        return
+      }
+      if (key == "ExecStop") {
+        if (sec != "[Service]") abort_awk(11, "ABORT: ExecStop outside [Service] in " FILENAME)
+        if (rhs == "" || unquote(rhs) == "") {
+          stop_cnt = 0
+          last_stop = ""
+        } else {
+          stop_cnt++
+          last_stop = rhs
+        }
+        return
+      }
+      if (key == "ExecStopPost") {
+        if (sec != "[Service]") abort_awk(11, "ABORT: ExecStopPost outside [Service] in " FILENAME)
+        if (rhs == "" || unquote(rhs) == "") {
+          post_cnt = 0
+          last_post = ""
+        } else {
+          post_cnt++
+          last_post = rhs
+        }
+        return
+      }
+      if (key == "EnvironmentFile") {
+        if (sec != "[Service]") {
+          abort_awk(11, "ABORT: EnvironmentFile outside [Service] in " FILENAME)
+        }
+        if (rhs == "" || unquote(rhs) == "") {
+          has_floor = 0
+          return
+        }
+        if (rhs == "/var/lib/shaper-fencing/fencing-floor.env") {
+          has_floor = 1
+          return
+        }
+        if (index(rhs, "fencing-floor.env") > 0) {
+          abort_awk(12, "ABORT: optional or quoted EnvironmentFile for fencing-floor.env forbidden in " FILENAME)
+        }
+        if (has_floor == 1) {
+          abort_awk(14, "ABORT: subsequent EnvironmentFile after fencing-floor.env forbidden in " FILENAME)
+        }
+        allowed_inst_env = 0
+        if (unit_name == "shaper-funit-vault.service" && rhs == "/etc/shaper/vault.env") {
+          allowed_inst_env = 1
+        } else if (is_vm_unit == 1 && (rhs == "-/etc/shaper/vm/%i/instance.env" || (vm_inst != "" && rhs == "-/etc/shaper/vm/" vm_inst "/instance.env"))) {
+          allowed_inst_env = 1
+        }
+        if (allowed_inst_env == 0) {
+          abort_awk(17, "ABORT: non-allowlisted EnvironmentFile (" rhs ") in " FILENAME)
+        }
+        return
+      } else if (sec == "[Unit]" && key == "Requires") {
+        if (rhs == "" || unquote(rhs) == "") {
+          has_req = 0
+        } else if (has_token(rhs, "shaper-generation-recover.service")) {
+          has_req = 1
+        }
+      } else if (sec == "[Unit]" && key == "After") {
+        if (rhs == "" || unquote(rhs) == "") {
+          has_after = 0
+        } else if (has_token(rhs, "shaper-generation-recover.service")) {
+          has_after = 1
+        }
+      }
+    }
+    {
+      if (err_code != 0) exit err_code
+      raw_in = $0
+      if (raw_in ~ /[\000-\010\013-\037\177]/ || index(raw_in, "\357\273\277") > 0 || index(raw_in, "\376\377") > 0 || index(raw_in, "\377\376") > 0) {
+        abort_awk(16, "ABORT: forbidden control byte (CR/NUL) or BOM in systemd unit/drop-in (" FILENAME ":" FNR ")")
+      }
+      t_in = trim(raw_in)
+      if (substr(t_in, 1, 1) == "#" || substr(t_in, 1, 1) == ";") {
+        next
+      }
+      if (cont == "" && t_in == "") {
+        next
+      }
+      if (has_odd_trailing_backslash(raw_in)) {
+        sub(/\\$/, " ", raw_in)
+        cont = cont raw_in
+        next
+      }
+      if (cont != "") {
+        raw_in = cont raw_in
+        cont = ""
+      }
+      process_line(raw_in)
+    }
+    END {
+      if (err_code != 0) {
+        exit err_code
+      }
+      if (cont != "") {
+        process_line(cont)
+      }
+      if (err_code != 0) {
+        exit err_code
+      }
+      if (unit_name == "shaper-generation-recover.service") {
+        if (svc_type != "oneshot" || remain_exit != "yes" || succ_cnt != 0 || execstart_cnt != 1 || last_execstart != "/usr/local/sbin/shaper-btrfs-generation-switch --recover --reboot-to-activate" || pre_cnt != 0 || startpost_cnt != 0 || reload_cnt != 0 || stop_cnt != 0 || post_cnt != 0) {
+          abort_awk(17, "ABORT: shaper-generation-recover.service does not match canonical oneshot recovery command")
+        }
+      } else {
+        if (unit_name == "shaper-funit-vault.service") {
+          if (svc_type != "simple" || succ_cnt != 0 || tmpfs_val != "" || v_strict != "1" || v_sock != "/run/shaper/vault.sock" || db_sock != "/run/mysqld/mysqld.sock" || v_db_user != "root" || v_db_name != "vault" || hw_file != "/var/lib/shaper-fencing/vault.epoch" || execstart_cnt != 1 || last_execstart != "/usr/libexec/shaper/funit-vault" || reload_cnt != 0 || stop_cnt != 0 || post_cnt != 0) {
+            abort_awk(17, "ABORT: shaper-funit-vault.service missing canonical Type, VAULT_STRICT_MULTI_UID=1, sockets, DB env, highwater, or ExecStart")
+          }
+          if (pre_cnt != 1 || pre_arr[1] != exp_vault_pre1 || startpost_cnt != 1 || last_startpost != exp_vault_startpost) {
+            abort_awk(17, "ABORT: shaper-funit-vault.service missing or non-canonical ExecStartPre/ExecStartPost")
+          }
+        } else if (unit_name == "shaper-funit-build-broker.service") {
+          if (svc_type != "simple" || succ_cnt != 0 || tmpfs_val != "/run/shaper:mode=1770,uid=0,gid=1000" || b_role_map != "0:root-steward,1005:ramure-engine" || b_sock != "/run/shaper_broker/build.sock" || b_nosav != "/run/shaper_broker/nosav" || hw_file != "/var/lib/shaper-fencing/broker.epoch" || bstate1 != "/var/lib/shaper/broker-state" || bstate2 != "/var/lib/shaper/broker-state" || execstart_cnt != 1 || last_execstart != "/usr/libexec/shaper/funit-build-broker" || reload_cnt != 0 || stop_cnt != 0) {
+            abort_awk(17, "ABORT: shaper-funit-build-broker.service missing canonical Type, TemporaryFileSystem, BUILD_BROKER_UID_ROLE_MAP, socket/nosav, highwater, state dir, or ExecStart")
+          }
+          if (pre_cnt != 3 || pre_arr[1] != exp_broker_pre1 || pre_arr[2] != exp_broker_pre2 || pre_arr[3] != exp_broker_pre3 || startpost_cnt != 1 || last_startpost != exp_broker_startpost || post_cnt != 1 || last_post != exp_broker_post) {
+            abort_awk(17, "ABORT: shaper-funit-build-broker.service missing or non-canonical ExecStartPre/ExecStartPost/ExecStopPost")
+          }
+        } else if (is_vm_unit == 1) {
+          if (svc_type != "simple" || succ_cnt != 1 || succ_status != "33" || kill_mode != "process" || kill_sig != "SIGKILL" || hw_file != "" || bstate1 != "" || bstate2 != "") {
+            abort_awk(17, "ABORT: micro-VM unit " unit_name " non-canonical Type/SuccessExitStatus/KillMode/KillSignal or unexpected env")
+          }
+          if (pre_cnt != 4 || !matches_tpl_or_inst(pre_arr[1], exp_vm_pre1, vm_inst) || !matches_tpl_or_inst(pre_arr[2], exp_vm_pre2, vm_inst) || !matches_tpl_or_inst(pre_arr[3], exp_vm_pre3, vm_inst) || !matches_tpl_or_inst(pre_arr[4], exp_vm_pre4, vm_inst)) {
+            abort_awk(17, "ABORT: micro-VM unit " unit_name " missing or altered canonical ExecStartPre chain")
+          }
+          if (execstart_cnt != 1 || !matches_tpl_or_inst(last_execstart, exp_vm_start, vm_inst)) {
+            abort_awk(17, "ABORT: micro-VM unit " unit_name " ExecStart deviates from canonical template")
+          }
+          if (startpost_cnt != 0 || reload_cnt != 0 || stop_cnt != 1 || !matches_tpl_or_inst(last_stop, exp_vm_stop, vm_inst)) {
+            abort_awk(17, "ABORT: micro-VM unit " unit_name " missing or altered canonical ExecStop")
+          }
+          if (post_cnt != 1 || !matches_tpl_or_inst(last_post, exp_vm_post, vm_inst)) {
+            abort_awk(17, "ABORT: micro-VM unit " unit_name " missing or altered canonical ExecStopPost")
+          }
+        }
+        if (has_floor != 1 || has_req != 1 || has_after != 1) {
+          abort_awk(13, sprintf("ABORT: incomplete effective fencing directives (floor=%d req=%d after=%d)", has_floor, has_req, has_after))
+        }
+      }
+    }
+  ' "${EFFECTIVE_FILES[@]}" || {
+    echo "ABORT: effective INI drop-in verification failed for ${UNIT} under ${ROOT_DIR}" >&2
+    return 1
+  }
+
+  if [ "$ROOT_DIR" = "/" ] && [ -d /run/systemd/system ] && [ "${SHAPER_SKIP_LIVE_SYSTEMCTL_CHECK:-0}" != "1" ] && [[ "$UNIT" != *@.service ]]; then
+    local SHOW_OUT="" SHOW_NORM="" LAST_ENV_FILE_LINE="" EXP_DROPINS=""
+    EXP_DROPINS="${EFFECTIVE_FILES[*]:1}"
+    SHOW_OUT="$(systemctl show -p Names -p LoadState -p NeedDaemonReload -p FragmentPath -p DropInPaths -p ConditionResult -p AssertResult -p SuccessExitStatus -p RootDirectory -p RootImage -p BindPaths -p BindReadOnlyPaths -p TemporaryFileSystem -p ExecSearchPath -p WorkingDirectory -p User -p Group -p DynamicUser -p Environment -p EnvironmentFiles -p ExecCondition -p ExecStartPre -p ExecStart -p ExecStartPost -p ExecReload -p ExecStop -p ExecStopPost -p UnsetEnvironment -p PassEnvironment -p Requires -p After "$UNIT")" || return 1
+    SHOW_NORM="$(printf '%s\n' "$SHOW_OUT" | sed 's/ ; start_time=.*$//')"
+    if ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "Names=${UNIT}" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "LoadState=loaded" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "NeedDaemonReload=no" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "FragmentPath=${BASE_FILE}" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "DropInPaths=${EXP_DROPINS}" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "RootDirectory=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "RootImage=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "BindPaths=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "BindReadOnlyPaths=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "ExecSearchPath=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "WorkingDirectory=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "User=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "Group=" \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "DynamicUser=no" \
+       || printf '%s\n' "$SHOW_NORM" | grep -Eq '^ExecCondition='; then
+      echo "ABORT: live systemd unit ${UNIT} has unexpected alias, LoadState, NeedDaemonReload, FragmentPath, DropInPaths, ExecCondition, or mount/path confinement override" >&2
+      return 1
+    fi
+    if [ "$UNIT" = "shaper-generation-recover.service" ]; then
+      if ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "ConditionResult=yes" \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "AssertResult=yes" \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "SuccessExitStatus=" \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "TemporaryFileSystem=" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStart={ path=/usr/local/sbin/shaper-btrfs-generation-switch ; argv[]=/usr/local/sbin/shaper-btrfs-generation-switch --recover --reboot-to-activate ; ignore_errors=no" \
+         || [ "$(printf '%s\n' "$SHOW_NORM" | grep -Ec '^Exec(Condition|StartPre|Start|StartPost|Reload|Stop|StopPost)=')" -ne 1 ]; then
+        echo "ABORT: live systemd state mismatch on shaper-generation-recover.service" >&2
+        return 1
+      fi
+      return 0
+    fi
+    LAST_ENV_FILE_LINE="$(printf '%s\n' "$SHOW_OUT" | grep -E '^EnvironmentFiles=' | tail -n 1 || true)"
+    if ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^UnsetEnvironment=$' \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^PassEnvironment=$' \
+       || [ "$LAST_ENV_FILE_LINE" != "EnvironmentFiles=/var/lib/shaper-fencing/fencing-floor.env (ignore_errors=no)" ] \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Requires=.*\bshaper-generation-recover\.service\b' \
+       || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^After=.*\bshaper-generation-recover\.service\b'; then
+      echo "ABORT: live systemd state for ${UNIT} does not match final non-optional fencing-floor.env without UnsetEnvironment/PassEnvironment" >&2
+      return 1
+    fi
+    if [ "$UNIT" = "shaper-funit-vault.service" ]; then
+      if ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "SuccessExitStatus=" \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "TemporaryFileSystem=" \
+         || [ "$(printf '%s\n' "$SHOW_NORM" | grep -Ec '^Exec(Condition|StartPre|Start|StartPost|Reload|Stop|StopPost)=')" -ne 3 ] \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/bin/rm ; argv[]=/bin/rm -f /run/shaper/vault.sock ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq 'ExecStartPost={ path=/bin/sh ; argv[]=/bin/sh -eu -c i=0; while [ "$i" -lt 40 ]; do [ -S /run/shaper/vault.sock ] && break; i=$((i + 1)); sleep 0.05; done; [ -S /run/shaper/vault.sock ]; chgrp 1000 /run/shaper/vault.sock && chmod 0660 /run/shaper/vault.sock ; ignore_errors=no' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?VAULT_STRICT_MULTI_UID=1( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?VAULT_SOCKET=/run/shaper/vault\.sock( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?DB_SOCKET=/run/mysqld/mysqld\.sock( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?VAULT_DB_USER=root( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?VAULT_DB_NAME=vault( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/vault\.epoch( .*)?$' \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStart={ path=/usr/libexec/shaper/funit-vault ; argv[]=/usr/libexec/shaper/funit-vault ; ignore_errors=no"; then
+        echo "ABORT: live systemd exact Environment/ExecStart/confinement mismatch on shaper-funit-vault.service" >&2
+        return 1
+      fi
+    elif [ "$UNIT" = "shaper-funit-build-broker.service" ]; then
+      if ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "SuccessExitStatus=" \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "TemporaryFileSystem=/run/shaper:mode=1770,uid=0,gid=1000" \
+         || [ "$(printf '%s\n' "$SHOW_NORM" | grep -Ec '^Exec(Condition|StartPre|Start|StartPost|Reload|Stop|StopPost)=')" -ne 6 ] \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/bin/mkdir ; argv[]=/bin/mkdir -p /run/shaper_broker/nosav ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/bin/rm ; argv[]=/bin/rm -f /run/shaper_broker/build.sock ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/usr/bin/nsenter ; argv[]=/usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStart={ path=/usr/libexec/shaper/funit-build-broker ; argv[]=/usr/libexec/shaper/funit-build-broker ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq 'ExecStartPost={ path=/bin/sh ; argv[]=/bin/sh -eu -c i=0; while [ "$i" -lt 40 ]; do [ -S /run/shaper_broker/build.sock ] && break; i=$((i + 1)); sleep 0.05; done; [ -S /run/shaper_broker/build.sock ]; chgrp 1000 /run/shaper_broker/build.sock && chmod 0660 /run/shaper_broker/build.sock && /usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock && /usr/bin/nsenter -t 1 -m -- /bin/ln /run/shaper_broker/build.sock /run/shaper/build.sock ; ignore_errors=no' \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStopPost={ path=/usr/bin/nsenter ; argv[]=/usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?BUILD_BROKER_UID_ROLE_MAP=0:root-steward,1005:ramure-engine( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?BUILD_BROKER_SOCKET=/run/shaper_broker/build\.sock( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?BUILD_BROKER_NOSAV_DIR=/run/shaper_broker/nosav( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/broker\.epoch( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?BUILD_BROKER_STATE_DIR=/var/lib/shaper/broker-state( .*)?$' \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=(.* )?SHAPER_BROKER_STATE_DIR=/var/lib/shaper/broker-state( .*)?$'; then
+        echo "ABORT: live systemd exact Environment/ExecStart/confinement mismatch on shaper-funit-build-broker.service" >&2
+        return 1
+      fi
+    elif [[ "$UNIT" == shaper-space-vm@*.service ]]; then
+      local LIVE_INST="${UNIT#shaper-space-vm@}"
+      LIVE_INST="${LIVE_INST%.service}"
+      local LIVE_PRE2="${CANON_VM_PRE2//%i/${LIVE_INST}}"
+      local LIVE_PRE4="${CANON_VM_PRE4//%i/${LIVE_INST}}"
+      local LIVE_START="${CANON_VM_START//%i/${LIVE_INST}}"
+      local LIVE_STOP="${CANON_VM_STOP//%i/${LIVE_INST}}"
+      local LIVE_POST="${CANON_VM_POST//%i/${LIVE_INST}}"
+      LIVE_PRE2="${LIVE_PRE2//\'/}"
+      LIVE_START="${LIVE_START//\'/}"
+      LIVE_STOP="${LIVE_STOP//\'/}"
+      LIVE_POST="${LIVE_POST//\'/}"
+      if ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "SuccessExitStatus=33" \
+         || ! printf '%s\n' "$SHOW_OUT" | grep -Fxq "TemporaryFileSystem=" \
+         || printf '%s\n' "$SHOW_OUT" | grep -Eq '^Environment=.*(SHAPER_VM_STATE_DISK=|SHAPER_VM_FENCING_DISK=|SHAPER_FENCING_HIGHWATER_FILE=)' \
+         || [ "$(printf '%s\n' "$SHOW_NORM" | grep -Ec '^Exec(Condition|StartPre|Start|StartPost|Reload|Stop|StopPost)=')" -ne 7 ] \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/usr/local/sbin/shaper-btrfs-generation-switch ; argv[]=/usr/local/sbin/shaper-btrfs-generation-switch --verify-vm-instance ${LIVE_INST} ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/bin/sh ; argv[]=${LIVE_PRE2} ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/bin/mkdir ; argv[]=${CANON_VM_PRE3} ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStartPre={ path=/bin/rm ; argv[]=${LIVE_PRE4} ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStart={ path=/bin/sh ; argv[]=${LIVE_START} ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStop={ path=/bin/sh ; argv[]=${LIVE_STOP} ; ignore_errors=no" \
+         || ! printf '%s\n' "$SHOW_NORM" | grep -Fxq "ExecStopPost={ path=/bin/sh ; argv[]=${LIVE_POST} ; ignore_errors=no"; then
+        echo "ABORT: live systemd exact ExecStartPre/ExecStart/ExecStop/ExecStopPost/SuccessExitStatus mismatch on ${UNIT}" >&2
+        return 1
+      fi
+    fi
+  fi
+  return 0
+}
+
+verify_root_fencing_dropins() {
+  local ROOT_DIR="$1"
+  verify_no_symlink_systemd_tree "$ROOT_DIR" || return 1
+  verify_auxiliary_shaper_env_files "$ROOT_DIR" || return 1
+  verify_single_unit_fencing_dropin_chain "$ROOT_DIR" "shaper-generation-recover.service" "2" || return 1
+  verify_single_unit_fencing_dropin_chain "$ROOT_DIR" "shaper-funit-vault.service" "1" || return 1
+  verify_single_unit_fencing_dropin_chain "$ROOT_DIR" "shaper-funit-build-broker.service" "1" || return 1
+
+  local OPT_RC=0
+  verify_single_unit_fencing_dropin_chain "$ROOT_DIR" "shaper-space-vm@.service" "0" || OPT_RC=$?
+  if [ "$OPT_RC" -eq 1 ]; then
+    return 1
+  fi
+
+  local VM_INSTANCES="" INST=""
+  VM_INSTANCES="$(discover_vm_instances_under_root "$ROOT_DIR")" || return 1
+  while IFS= read -r INST; do
+    [ -n "$INST" ] || continue
+    OPT_RC=0
+    verify_single_unit_fencing_dropin_chain "$ROOT_DIR" "shaper-space-vm@${INST}.service" "0" || OPT_RC=$?
+    if [ "$OPT_RC" -eq 1 ]; then
+      return 1
+    fi
+  done <<< "$VM_INSTANCES"
+  return 0
+}
+
+# Rejects any persistent *-vm.inflight or *-vm.unclean marker inside FENCING_DIR, detecting forced micro-VM
+# termination (SIGKILL / crash) even across automatic Restart=on-failure, systemctl reset-failed, or full
+# host reboot when Asterinas ext2 leaves s_state == VALID.
+verify_no_vm_inflight_markers() {
+  if [ ! -d "$FENCING_DIR" ]; then
+    return 0
+  fi
+  local INFLIGHT_HITS=""
+  INFLIGHT_HITS="$(find "$FENCING_DIR" -maxdepth 1 \( -name '*.inflight' -o -name '*.unclean' \))" || {
+    echo "ABORT: find failed checking inflight/unclean markers in ${FENCING_DIR}" >&2
+    return 1
+  }
+  if [ -n "$INFLIGHT_HITS" ]; then
+    echo "ABORT: persistent micro-VM inflight/unclean marker(s) present (${INFLIGHT_HITS}) — forced/unclean VM termination detected across reboot" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Verifies on live systemd hosts that all stateful host & micro-VM units are stopped before rollback,
+# fails closed on any systemctl enumeration error, cross-checks all disk-configured VM instances,
+# and rejects any forced/unclean micro-VM termination or lingering .inflight lease.
+verify_host_services_quiesced_for_rollback() {
+  verify_no_vm_inflight_markers || return 1
+  if [ ! -d /run/systemd/system ] || [ "${SHAPER_SKIP_LIVE_SYSTEMCTL_CHECK:-0}" = "1" ]; then
+    return 0
+  fi
+  local UNIT="" LSTATE="" ACT="" MPID=""
+  for UNIT in shaper-funit-vault.service shaper-funit-build-broker.service; do
+    LSTATE="$(systemctl show -p LoadState --value "$UNIT")" || return 1
+    ACT="$(systemctl show -p ActiveState --value "$UNIT")" || return 1
+    MPID="$(systemctl show -p MainPID --value "$UNIT")" || return 1
+    if [ "$LSTATE" != "loaded" ] || [ "$ACT" = "active" ] || [ "$ACT" = "activating" ] || [ "$ACT" = "reloading" ] || [ "$ACT" = "deactivating" ] || [ "$MPID" != "0" ]; then
+      echo "ABORT: host service ${UNIT} is not loaded/quiesced before rollback (LoadState=${LSTATE} ActiveState=${ACT} MainPID=${MPID})" >&2
+      return 1
+    fi
+  done
+
+  for UNIT in shaper-ramure-engine.service mariadb-canary.service mariadb.service; do
+    LSTATE="$(systemctl show -p LoadState --value "$UNIT")" || return 1
+    if [ "$LSTATE" = "loaded" ]; then
+      ACT="$(systemctl show -p ActiveState --value "$UNIT")" || return 1
+      MPID="$(systemctl show -p MainPID --value "$UNIT")" || return 1
+      if [ "$ACT" = "active" ] || [ "$ACT" = "activating" ] || [ "$ACT" = "reloading" ] || [ "$ACT" = "deactivating" ] || [ "$MPID" != "0" ]; then
+        echo "ABORT: companion service ${UNIT} is still active before rollback (ActiveState=${ACT} MainPID=${MPID})" >&2
+        return 1
+      fi
+    fi
+  done
+
+  local LIST_RAW="" DISK_INSTS="" VM_UNITS="" U="" RES="" MONO="" ECODE="" ESTATUS=""
+  LIST_RAW="$(systemctl list-units --all --plain --no-legend 'shaper-space-vm@*.service' 'shaper-fk-host-bridge@*.service')" || {
+    echo "ABORT: systemctl list-units failed while verifying micro-VM quiescence before rollback" >&2
+    return 1
+  }
+  DISK_INSTS="$(discover_vm_instances_under_root "/")" || return 1
+  VM_UNITS="$(
+    {
+      printf '%s\n' "$LIST_RAW" | awk 'NF > 0 { if ($1 == "●" || $1 == "*" || $1 == "×") print $2; else print $1 }'
+      while IFS= read -r INST; do
+        [ -n "$INST" ] || continue
+        printf 'shaper-space-vm@%s.service\n' "$INST"
+        printf 'shaper-fk-host-bridge@%s.service\n' "$INST"
+      done <<< "$DISK_INSTS"
+    } | awk 'NF > 0' | LC_ALL=C sort -u
+  )"
+
+  while IFS= read -r U; do
+    [ -n "$U" ] || continue
+    LSTATE="$(systemctl show -p LoadState --value "$U")" || return 1
+    ACT="$(systemctl show -p ActiveState --value "$U")" || return 1
+    MPID="$(systemctl show -p MainPID --value "$U")" || return 1
+    if [ "$LSTATE" != "loaded" ] || [ "$ACT" = "active" ] || [ "$ACT" = "activating" ] || [ "$ACT" = "reloading" ] || [ "$ACT" = "deactivating" ] || [ "$MPID" != "0" ]; then
+      echo "ABORT: micro-VM unit ${U} is not loaded/quiesced before rollback (LoadState=${LSTATE} ActiveState=${ACT} MainPID=${MPID})" >&2
+      return 1
+    fi
+    if [[ "$U" == shaper-space-vm@*.service ]]; then
+      RES="$(systemctl show -p Result --value "$U")" || return 1
+      MONO="$(systemctl show -p ExecMainStartTimestampMonotonic --value "$U")" || return 1
+      ECODE="$(systemctl show -p ExecMainCode --value "$U")" || return 1
+      ESTATUS="$(systemctl show -p ExecMainStatus --value "$U")" || return 1
+      if [ "$RES" != "success" ]; then
+        echo "ABORT: micro-VM ${U} recorded non-success Result=${RES} before rollback" >&2
+        return 1
+      fi
+      if [ "$MONO" != "0" ] && { [ "$ECODE" != "1" ] || [ "$ESTATUS" != "33" ]; }; then
+        echo "ABORT: micro-VM ${U} did not complete clean post-umount poweroff (Result=${RES} ExecMainCode=${ECODE} ExecMainStatus=${ESTATUS}; expected success/1/33)" >&2
+        return 1
+      fi
+    fi
+  done <<< "$VM_UNITS"
+  return 0
+}
+
+# Reads guest micro-VM fencing epochs stored inside an unmounted ext2 image via read-only debugfs dump
+# (enforcing mandatory fuser exit-code 1 quiescence, clean ext2 superblock + e2fsck -fn == 0,
+# header-line Type: regular, Links: 1, Size <= 64, and raw NUL/newline safety).
+read_max_ext2_guest_fencing_epoch() {
+  local IMG_PATH="$1"
+  local MAX_G="0" GUEST_REL="" STAT_OUT="" HDR_LINE="" INODE_SIZE="" TMP_DUMP="" VAL="" RC=0 FUSER_RC=0
+  if [ -L "$IMG_PATH" ] || [ ! -f "$IMG_PATH" ]; then
+    echo "ABORT: guest fencing image ${IMG_PATH} is a symlink or not a regular file" >&2
+    return 1
+  fi
+  command -v fuser >/dev/null 2>&1 || {
+    echo "ABORT: fuser (psmisc) is required to verify offline quiescence of ${IMG_PATH}" >&2
+    return 1
+  }
+  FUSER_RC=0
+  fuser "$IMG_PATH" >/dev/null 2>&1 || FUSER_RC=$?
+  if [ "$FUSER_RC" -eq 0 ]; then
+    echo "ABORT: guest fencing image ${IMG_PATH} is still held open by an active process" >&2
+    return 1
+  elif [ "$FUSER_RC" -ne 1 ]; then
+    echo "ABORT: fuser failed inspecting ${IMG_PATH} (exit=${FUSER_RC}; expected 1 = no open writers)" >&2
+    return 1
+  fi
+  command -v dumpe2fs >/dev/null 2>&1 && command -v e2fsck >/dev/null 2>&1 || {
+    echo "ABORT: dumpe2fs and e2fsck (e2fsprogs) are required to verify clean unmount of ${IMG_PATH}" >&2
+    return 1
+  }
+  if ! dumpe2fs -h "$IMG_PATH" 2>/dev/null | grep -Eq '^Filesystem state:[[:space:]]+clean$'; then
+    echo "ABORT: guest ext2 image ${IMG_PATH} superblock state is not clean (unclean VM termination detected)" >&2
+    return 1
+  fi
+  if ! e2fsck -fn "$IMG_PATH" >/dev/null 2>&1; then
+    echo "ABORT: offline e2fsck -fn failed on guest ext2 image ${IMG_PATH}" >&2
+    return 1
+  fi
+  command -v debugfs >/dev/null 2>&1 || {
+    echo "ABORT: debugfs is required to inspect guest fencing image ${IMG_PATH}" >&2
+    return 1
+  }
+  for GUEST_REL in "/vault/fencing_epoch" "/broker/fencing_epoch"; do
+    STAT_OUT="$(debugfs -R "stat ${GUEST_REL}" "$IMG_PATH" 2>&1)" || {
+      echo "ABORT: debugfs failed opening ${IMG_PATH}" >&2
+      return 1
+    }
+    if printf "%s\n" "$STAT_OUT" | grep -Fq "File not found by ext2_lookup"; then
+      continue
+    fi
+    HDR_LINE="$(printf "%s\n" "$STAT_OUT" | grep -E "^Inode:[[:space:]]+[0-9]+" | head -n 1 || true)"
+    if [[ ! "$HDR_LINE" =~ Type:[[:space:]]+regular[[:space:]] ]] || ! printf "%s\n" "$STAT_OUT" | grep -Eq "^Links:[[:space:]]+1[[:space:]]+"; then
+      echo "ABORT: non-regular or multi-link guest fencing inode ${GUEST_REL} in ${IMG_PATH}" >&2
+      return 1
+    fi
+    INODE_SIZE="$(printf "%s\n" "$STAT_OUT" | sed -n "s/.*Size:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | head -n 1)"
+    if ! is_pos_uint "$INODE_SIZE" || [ "$INODE_SIZE" -gt 64 ]; then
+      echo "ABORT: invalid or oversized guest fencing inode size '${INODE_SIZE}' for ${GUEST_REL} in ${IMG_PATH}" >&2
+      return 1
+    fi
+    TMP_DUMP="$(umask 0077 && mktemp "${FENCING_DIR}/.guest-dump.XXXXXX")" || return 1
+    rm -f "$TMP_DUMP"
+    debugfs -R "dump ${GUEST_REL} ${TMP_DUMP}" "$IMG_PATH" >/dev/null 2>&1 || {
+      rm -f "$TMP_DUMP" 2>/dev/null || true
+      echo "ABORT: debugfs dump failed for ${IMG_PATH}:${GUEST_REL}" >&2
+      return 1
+    }
+    VAL="$(read_strict_u64_file "$TMP_DUMP")" || {
+      rm -f "$TMP_DUMP" 2>/dev/null || true
+      echo "ABORT: malformed raw u64 epoch in ${IMG_PATH}:${GUEST_REL}" >&2
+      return 1
+    }
+    rm -f "$TMP_DUMP" 2>/dev/null || true
+    RC=0
+    u64_gt "$VAL" "$MAX_G" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+      MAX_G="$VAL"
+    elif [ "$RC" -gt 1 ]; then
+      return 1
+    fi
+  done
+  printf "%s\n" "$MAX_G"
+}
+
+resolve_fencing_service_owners() {
+  VAULT_OWNER="0:${FENCING_GID}"
+  if id -u shaper-vault >/dev/null 2>&1; then
+    VAULT_OWNER="shaper-vault:${FENCING_GID}"
+  fi
+  BROKER_OWNER="0:${FENCING_GID}"
+  if id -u shaper-broker >/dev/null 2>&1; then
+    BROKER_OWNER="shaper-broker:${FENCING_GID}"
+  fi
+}
+
+read_max_fencing_dir_epoch() {
+  local MAX_E="0" VAL="" F="" SYM_HITS="" RC=0
+  if [ ! -d "$FENCING_DIR" ]; then
+    printf "0\n"
+    return 0
+  fi
+  SYM_HITS="$(find "$FENCING_DIR" -maxdepth 2 -type l)" || {
+    echo "ABORT: find failed checking symlinks inside ${FENCING_DIR}" >&2
+    return 1
+  }
+  if [ -n "$SYM_HITS" ]; then
+    echo "ABORT: symlink entry detected inside ${FENCING_DIR}: ${SYM_HITS}" >&2
+    return 1
+  fi
+  for F in \
+    "${FENCING_DIR}/vault.epoch" \
+    "${FENCING_DIR}/broker.epoch" \
+    "${FENCING_DIR}/vault/fencing_epoch" \
+    "${FENCING_DIR}/broker/fencing_epoch"; do
+    if [ -L "$F" ]; then
+      echo "ABORT: symlink forbidden at ${F}" >&2
+      return 1
+    fi
+    if [ -e "$F" ]; then
+      VAL="$(read_strict_u64_file "$F")" || {
+        echo "ABORT: malformed or out-of-range u64 epoch in ${F}" >&2
+        return 1
+      }
+      RC=0
+      u64_gt "$VAL" "$MAX_E" || RC=$?
+      if [ "$RC" -eq 0 ]; then
+        MAX_E="$VAL"
+      elif [ "$RC" -gt 1 ]; then
+        return 1
+      fi
+    fi
+  done
+  local ENV_F="${FENCING_DIR}/fencing-floor.env"
+  if [ -L "$ENV_F" ]; then
+    echo "ABORT: symlink forbidden at ${ENV_F}" >&2
+    return 1
+  fi
+  if [ -e "$ENV_F" ]; then
+    VAL="$(read_strict_fencing_env_file "$ENV_F")" || {
+      echo "ABORT: malformed or multi-entry SHAPER_FENCING_EPOCH in ${ENV_F}" >&2
+      return 1
+    }
+    RC=0
+    u64_gt "$VAL" "$MAX_E" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+      MAX_E="$VAL"
+    elif [ "$RC" -gt 1 ]; then
+      return 1
+    fi
+  fi
+  printf "%s\n" "$MAX_E"
+}
+
+compute_next_rollback_fencing_floor() {
+  local MAX_SEEN="0" VAL="" CAND="" IMG="" RC=0 F_ENTRIES="" FE="" FE_DIR="" FE_BASE="" VM_INSTS="" INST="" DROOT="" FOUND_EXT2="" FOUND_BROKER="" DOT_HITS=""
+  local EXT2_CANDS=() BROKER_CANDS=()
+  verify_no_vm_inflight_markers || return 1
+  verify_root_fencing_dropins "${SHAPER_AUX_ENV_ROOT:-/}" || return 1
+  if [ -d "$FENCING_DIR" ]; then
+    F_ENTRIES="$(find "$FENCING_DIR" -maxdepth 2 -mindepth 1)" || {
+      echo "ABORT: find failed auditing entries inside ${FENCING_DIR}" >&2
+      return 1
+    }
+    while IFS= read -r FE; do
+      [ -n "$FE" ] || continue
+      FE_DIR="$(dirname "$FE")" || return 1
+      FE_BASE="$(basename "$FE")" || return 1
+      if [[ "$FE_BASE" == .* ]]; then
+        echo "ABORT: dot-prefixed hidden entry forbidden inside ${FENCING_DIR}: ${FE}" >&2
+        return 1
+      fi
+      if [ "$FE" = "${FENCING_DIR}/vault" ] || [ "$FE" = "${FENCING_DIR}/broker" ]; then
+        if [ -L "$FE" ] || [ ! -d "$FE" ]; then
+          echo "ABORT: non-directory or symlink at ${FE}" >&2
+          return 1
+        fi
+      elif [ "$FE" = "${FENCING_DIR}/vault.epoch" ] \
+           || [ "$FE" = "${FENCING_DIR}/broker.epoch" ] \
+           || [ "$FE" = "${FENCING_DIR}/fencing-floor.env" ] \
+           || [ "$FE" = "${FENCING_DIR}/vault/fencing_epoch" ] \
+           || [ "$FE" = "${FENCING_DIR}/broker/fencing_epoch" ]; then
+        if [ -L "$FE" ] || [ ! -f "$FE" ]; then
+          echo "ABORT: non-regular or symlink file at ${FE}" >&2
+          return 1
+        fi
+      elif [ "$FE_DIR" = "$FENCING_DIR" ] && [[ "$FE_BASE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.ext2$ ]]; then
+        if [ -L "$FE" ] || [ ! -f "$FE" ]; then
+          echo "ABORT: non-regular or symlink ext2 file at ${FE}" >&2
+          return 1
+        fi
+        EXT2_CANDS+=("$FE")
+      else
+        echo "ABORT: unexpected unscanned file or nested disk image inside ${FENCING_DIR}: ${FE}" >&2
+        return 1
+      fi
+    done <<< "$F_ENTRIES"
+  fi
+  VM_INSTS="$(discover_vm_instances_under_root "${SHAPER_AUX_ENV_ROOT:-/}")" || return 1
+  while IFS= read -r INST; do
+    [ -n "$INST" ] || continue
+    if [ -e "${VAR_SHAPER_MNT}/vm-images/${INST}/shaper-framekernel.elf" ] || [ -e "${FENCING_DIR}/${INST}-vm-fencing.ext2" ]; then
+      if [ ! -f "${VAR_SHAPER_MNT}/vm-images/${INST}/shaper-state.ext2" ] || [ ! -f "${FENCING_DIR}/${INST}-vm-fencing.ext2" ]; then
+        echo "ABORT: VM instance '${INST}' is missing canonical shaper-state.ext2 or ${INST}-vm-fencing.ext2" >&2
+        return 1
+      fi
+    fi
+  done <<< "$VM_INSTS"
+  MAX_SEEN="$(read_max_fencing_dir_epoch)" || return 1
+
+  local EXTRA_VAR_SHAPER="${1:-}"
+  local DROOTS=("$VAR_SHAPER_MNT" "${POOL_ROOT}/@var_shaper")
+  if [ -n "$EXTRA_VAR_SHAPER" ] && [ -d "$EXTRA_VAR_SHAPER" ]; then
+    DROOTS+=("$EXTRA_VAR_SHAPER")
+  fi
+  for DROOT in "${DROOTS[@]}"; do
+    [ -d "$DROOT" ] || continue
+    if [ -e "${DROOT}/broker-state/fencing_epoch" ] || [ -L "${DROOT}/broker-state/fencing_epoch" ]; then
+      BROKER_CANDS+=("${DROOT}/broker-state/fencing_epoch")
+    fi
+    if [ -d "${DROOT}/spaces" ]; then
+      DOT_HITS="$(find "${DROOT}/spaces" -maxdepth 2 -mindepth 1 -name '.*')" || return 1
+      if [ -n "$DOT_HITS" ]; then
+        echo "ABORT: dot-prefixed hidden entry forbidden under ${DROOT}/spaces: ${DOT_HITS}" >&2
+        return 1
+      fi
+      FOUND_BROKER="$(find "${DROOT}/spaces" -maxdepth 3 -mindepth 3 -path '*/broker-state/fencing_epoch')" || return 1
+      while IFS= read -r CAND; do
+        [ -n "$CAND" ] || continue
+        BROKER_CANDS+=("$CAND")
+      done <<< "$FOUND_BROKER"
+    fi
+    if [ -d "${DROOT}/vm-images" ]; then
+      DOT_HITS="$(find "${DROOT}/vm-images" -maxdepth 2 -mindepth 1 -name '.*')" || return 1
+      if [ -n "$DOT_HITS" ]; then
+        echo "ABORT: dot-prefixed hidden entry forbidden under ${DROOT}/vm-images: ${DOT_HITS}" >&2
+        return 1
+      fi
+      FOUND_EXT2="$(find "${DROOT}/vm-images" -maxdepth 2 -mindepth 2 -name '*.ext2')" || return 1
+      while IFS= read -r IMG; do
+        [ -n "$IMG" ] || continue
+        EXT2_CANDS+=("$IMG")
+      done <<< "$FOUND_EXT2"
+    fi
+  done
+
+  for CAND in "${BROKER_CANDS[@]}"; do
+    if [ -L "$CAND" ]; then
+      echo "ABORT: symlink forbidden at broker epoch candidate ${CAND}" >&2
+      return 1
+    fi
+    if [ -e "$CAND" ]; then
+      VAL="$(read_strict_u64_file "$CAND")" || {
+        echo "ABORT: malformed or out-of-range u64 broker epoch in ${CAND}" >&2
+        return 1
+      }
+      RC=0
+      u64_gt "$VAL" "$MAX_SEEN" || RC=$?
+      if [ "$RC" -eq 0 ]; then
+        MAX_SEEN="$VAL"
+      elif [ "$RC" -gt 1 ]; then
+        return 1
+      fi
+    fi
+  done
+
+  for IMG in "${EXT2_CANDS[@]}"; do
+    if [ -L "$IMG" ]; then
+      echo "ABORT: symlink forbidden at guest ext2 candidate ${IMG}" >&2
+      return 1
+    fi
+    if [ -e "$IMG" ]; then
+      VAL="$(read_max_ext2_guest_fencing_epoch "$IMG")" || return 1
+      RC=0
+      u64_gt "$VAL" "$MAX_SEEN" || RC=$?
+      if [ "$RC" -eq 0 ]; then
+        MAX_SEEN="$VAL"
+      elif [ "$RC" -gt 1 ]; then
+        return 1
+      fi
+    fi
+  done
+
+  u64_checked_inc "$MAX_SEEN" || return 1
+}
+
+# Tempfile is ALWAYS created inside root-owned 0750 FENCING_DIR (never inside a service-UID subdir),
+# using chown -h and mv -fT to defeat symlink races.
+atomic_write_fencing_file() {
+  local DEST="$1" MODE="$2" OWNER="$3" CONTENT="$4"
+  local DEST_DIR="" TMP_DEST=""
+  DEST_DIR="$(dirname "$DEST")" || return 1
+  if [ -L "$FENCING_DIR" ] || [ ! -d "$FENCING_DIR" ] || [ -L "$DEST_DIR" ] || [ ! -d "$DEST_DIR" ] || [ -L "$DEST" ]; then
+    echo "ABORT: refusing to write symlink or missing parent at ${DEST}" >&2
+    return 1
+  fi
+  if [ -e "$DEST" ] && [ ! -f "$DEST" ]; then
+    echo "ABORT: destination ${DEST} exists and is not a regular file" >&2
+    return 1
+  fi
+  TMP_DEST="$(umask 0077 && mktemp "${FENCING_DIR}/.fencing.XXXXXX")" || return 1
+  if [ -z "$TMP_DEST" ] || [ -L "$TMP_DEST" ] || [ ! -f "$TMP_DEST" ]; then
+    rm -f "$TMP_DEST" 2>/dev/null || true
+    return 1
+  fi
+  printf "%s\n" "$CONTENT" > "$TMP_DEST" || { rm -f "$TMP_DEST" 2>/dev/null || true; return 1; }
+  chown -h "$OWNER" "$TMP_DEST" || { rm -f "$TMP_DEST" 2>/dev/null || true; return 1; }
+  chmod "$MODE" "$TMP_DEST" || { rm -f "$TMP_DEST" 2>/dev/null || true; return 1; }
+  sync -f "$TMP_DEST" || { rm -f "$TMP_DEST" 2>/dev/null || true; return 1; }
+  if [ -L "$DEST" ]; then
+    rm -f "$TMP_DEST" 2>/dev/null || true
+    return 1
+  fi
+  mv -fT "$TMP_DEST" "$DEST" || { rm -f "$TMP_DEST" 2>/dev/null || true; return 1; }
+  sync -f "$DEST_DIR" || return 1
+  if [ "$DEST_DIR" != "$FENCING_DIR" ]; then
+    sync -f "$FENCING_DIR" || return 1
+  fi
+  verify_fencing_file_exact "$DEST" "$MODE" "$OWNER" "$CONTENT" || return 1
+  return 0
+}
+
+apply_rollback_fencing_floor() {
+  local REQ_FLOOR="$1"
+  if ! is_pos_u64 "$REQ_FLOOR"; then
+    echo "ABORT: invalid u64 rollback_fencing_floor='${REQ_FLOOR}'" >&2
+    return 1
+  fi
+  prepare_and_verify_fencing_dir || return 1
+  local CUR_MAX="0" EFFECTIVE_FLOOR="$REQ_FLOOR" RC=0
+  CUR_MAX="$(read_max_fencing_dir_epoch)" || return 1
+  u64_gt "$CUR_MAX" "$EFFECTIVE_FLOOR" || RC=$?
+  if [ "$RC" -eq 0 ]; then
+    EFFECTIVE_FLOOR="$CUR_MAX"
+  elif [ "$RC" -gt 1 ]; then
+    return 1
+  fi
+
+  local VAULT_OWNER="" BROKER_OWNER=""
+  resolve_fencing_service_owners
+  atomic_write_fencing_file "${FENCING_DIR}/fencing-floor.env" "0640" "0:${FENCING_GID}" "SHAPER_FENCING_EPOCH=${EFFECTIVE_FLOOR}" || return 1
+  atomic_write_fencing_file "${FENCING_DIR}/vault.epoch" "0600" "$VAULT_OWNER" "${EFFECTIVE_FLOOR}" || return 1
+  atomic_write_fencing_file "${FENCING_DIR}/broker.epoch" "0600" "$BROKER_OWNER" "${EFFECTIVE_FLOOR}" || return 1
+  verify_committed_rollback_fencing_floor "$EFFECTIVE_FLOOR" || return 1
+  return 0
+}
+
+verify_committed_rollback_fencing_floor() {
+  local REQ_FLOOR="$1"
+  if ! is_pos_u64 "$REQ_FLOOR"; then
+    echo "ABORT: invalid committed u64 rollback_fencing_floor='${REQ_FLOOR}'" >&2
+    return 1
+  fi
+  if [ -L "$FENCING_DIR" ] || [ ! -d "$FENCING_DIR" ]; then
+    echo "ABORT: missing or symlink fencing dir ${FENCING_DIR}" >&2
+    return 1
+  fi
+  local DIR_META="" EXP_DIR_UG=""
+  EXP_DIR_UG="$(resolve_expected_uid_gid "0:${FENCING_GID}")" || return 1
+  DIR_META="$(stat -c "%04a %u:%g" "$FENCING_DIR")" || return 1
+  if [ "$DIR_META" != "0750 ${EXP_DIR_UG}" ]; then
+    echo "ABORT: committed fencing dir ${FENCING_DIR} metadata '${DIR_META}' != '0750 ${EXP_DIR_UG}'" >&2
+    return 1
+  fi
+
+  local VAULT_OWNER="" BROKER_OWNER=""
+  resolve_fencing_service_owners
+  local F="" EXP_OWNER="" EXP_UID="" GOT_UID="" GOT_MODE="" GOT_LINKS="" VAL="" RC=0
+  for SPEC in "${FENCING_DIR}/vault.epoch|${VAULT_OWNER}" "${FENCING_DIR}/broker.epoch|${BROKER_OWNER}"; do
+    F="${SPEC%%|*}"
+    EXP_OWNER="${SPEC#*|}"
+    EXP_UID="$(resolve_expected_uid_gid "$EXP_OWNER" | cut -d: -f1)" || return 1
+    if [ -L "$F" ] || [ ! -f "$F" ]; then
+      echo "ABORT: missing or symlink fencing epoch file ${F}" >&2
+      return 1
+    fi
+    GOT_UID="$(stat -c "%u" "$F")" || return 1
+    GOT_MODE="$(stat -c "%04a" "$F")" || return 1
+    GOT_LINKS="$(stat -c "%h" "$F")" || return 1
+    if [ "$GOT_LINKS" != "1" ] || [ "$GOT_UID" != "$EXP_UID" ] || [ "$GOT_MODE" != "0600" ]; then
+      echo "ABORT: ${F} metadata mismatch (links=${GOT_LINKS} uid=${GOT_UID} mode=${GOT_MODE}, expected 1 ${EXP_UID} 0600)" >&2
+      return 1
+    fi
+    VAL="$(read_strict_u64_file "$F")" || {
+      echo "ABORT: malformed u64 value in ${F}" >&2
+      return 1
+    }
+    RC=0
+    u64_lt "$VAL" "$REQ_FLOOR" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+      echo "ABORT: ${F} value '${VAL}' < rollback_fencing_floor '${REQ_FLOOR}'" >&2
+      return 1
+    elif [ "$RC" -gt 1 ]; then
+      return 1
+    fi
+  done
+
+  local ENV_F="${FENCING_DIR}/fencing-floor.env"
+  VAL="$(read_strict_fencing_env_file "$ENV_F")" || {
+    echo "ABORT: malformed u64 SHAPER_FENCING_EPOCH in ${ENV_F}" >&2
+    return 1
+  }
+  RC=0
+  u64_lt "$VAL" "$REQ_FLOOR" || RC=$?
+  if [ "$RC" -eq 0 ]; then
+    echo "ABORT: ${ENV_F} value '${VAL}' < rollback_fencing_floor '${REQ_FLOOR}'" >&2
+    return 1
+  elif [ "$RC" -gt 1 ]; then
+    return 1
+  fi
+  verify_fencing_file_exact "$ENV_F" "0640" "0:${FENCING_GID}" "SHAPER_FENCING_EPOCH=${VAL}" || return 1
+  return 0
+}
+
+prevalidate_tx_subvolumes() {
+  local DOC_FILE="$1"
+  local POOL_META=""
+  POOL_META="$(findmnt -n -o UUID,FSTYPE -T "$POOL_ROOT")" || return 1
+  if [ -z "$POOL_META" ] || [[ "$POOL_META" != *" btrfs" ]]; then
+    echo "ABORT: pool root ${POOL_ROOT} is not mounted on btrfs (got '${POOL_META}')" >&2
+    return 1
+  fi
+
+  local SEEN_TARGETS=" "
+  local SEEN_PARTNERS=" "
+  for SUBVOL in @root @var_shaper @mariadb_hot; do
+    local TARGET_ID="" PARTNER="" CUR_ID="" PARTNER_ID="" SUB_META="" PART_META="" SUB_INO="" PART_INO=""
+    TARGET_ID="$(jq -er --arg s "$SUBVOL" '.subvolumes[$s].target_rootid' "$DOC_FILE")" || return 1
+    PARTNER="$(jq -er --arg s "$SUBVOL" '.subvolumes[$s].partner' "$DOC_FILE")" || return 1
+    if ! is_pos_uint "$TARGET_ID"; then
+      echo "ABORT: invalid target_rootid='${TARGET_ID}' for ${SUBVOL}" >&2
+      return 1
+    fi
+    if ! is_canonical_subvol_name "$PARTNER" || [ "$PARTNER" = "$SUBVOL" ]; then
+      echo "ABORT: non-canonical partner='${PARTNER}' for ${SUBVOL}" >&2
+      return 1
+    fi
+    case "$SEEN_TARGETS" in
+      *" ${TARGET_ID} "*)
+        echo "ABORT: duplicate target_rootid=${TARGET_ID} across subvolumes" >&2
+        return 1
+        ;;
+    esac
+    SEEN_TARGETS="${SEEN_TARGETS}${TARGET_ID} "
+
+    if [ "$PARTNER" = "@root" ] || [ "$PARTNER" = "@var_shaper" ] || [ "$PARTNER" = "@mariadb_hot" ]; then
+      echo "ABORT: partner='${PARTNER}' collides with a live canonical subvolume name" >&2
+      return 1
+    fi
+    case "$SEEN_PARTNERS" in
+      *" ${PARTNER} "*)
+        echo "ABORT: duplicate partner='${PARTNER}' across subvolumes" >&2
+        return 1
+        ;;
+    esac
+    SEEN_PARTNERS="${SEEN_PARTNERS}${PARTNER} "
+
+    if [ ! -d "${POOL_ROOT}/${SUBVOL}" ] || [ -L "${POOL_ROOT}/${SUBVOL}" ]; then
+      echo "ABORT: ${POOL_ROOT}/${SUBVOL} is missing or a symlink" >&2
+      return 1
+    fi
+    if [ ! -d "${POOL_ROOT}/${PARTNER}" ] || [ -L "${POOL_ROOT}/${PARTNER}" ]; then
+      echo "ABORT: ${POOL_ROOT}/${PARTNER} is missing or a symlink" >&2
+      return 1
+    fi
+
+    # Note: Linux btrfs_statfs() XORs statfs.f_fsid with each subvolume's objectid, so
+    # stat -fc '%i' differs per subvolume; verify identical Btrfs pool UUID + fstype via
+    # findmnt -T AND verify BTRFS_FIRST_FREE_OBJECTID (ino == 256) on both subvolume roots.
+    SUB_META="$(findmnt -n -o UUID,FSTYPE -T "${POOL_ROOT}/${SUBVOL}")" || return 1
+    PART_META="$(findmnt -n -o UUID,FSTYPE -T "${POOL_ROOT}/${PARTNER}")" || return 1
+    if [ "$SUB_META" != "$POOL_META" ] || [ "$PART_META" != "$POOL_META" ]; then
+      echo "ABORT: Btrfs pool UUID mismatch for ${SUBVOL} ('${SUB_META}') or ${PARTNER} ('${PART_META}') against pool root ('${POOL_META}')" >&2
+      return 1
+    fi
+    SUB_INO="$(stat -c '%i' "${POOL_ROOT}/${SUBVOL}")" || return 1
+    PART_INO="$(stat -c '%i' "${POOL_ROOT}/${PARTNER}")" || return 1
+    if [ "$SUB_INO" != "256" ] || [ "$PART_INO" != "256" ]; then
+      echo "ABORT: ${SUBVOL} (ino=${SUB_INO}) or ${PARTNER} (ino=${PART_INO}) is not a Btrfs subvolume root (expected ino=256)" >&2
+      return 1
+    fi
+
+    CUR_ID="$(btrfs inspect-internal rootid "${POOL_ROOT}/${SUBVOL}")" || return 1
+    PARTNER_ID="$(btrfs inspect-internal rootid "${POOL_ROOT}/${PARTNER}")" || return 1
+    if ! is_pos_uint "$CUR_ID" || ! is_pos_uint "$PARTNER_ID" || [ "$CUR_ID" = "$PARTNER_ID" ]; then
+      echo "ABORT: invalid or identical Btrfs rootids for ${SUBVOL} (${CUR_ID}) and ${PARTNER} (${PARTNER_ID})" >&2
+      return 1
+    fi
+    if [ "$CUR_ID" != "$TARGET_ID" ] && [ "$PARTNER_ID" != "$TARGET_ID" ]; then
+      echo "ABORT: neither ${SUBVOL} (rootid=${CUR_ID}) nor partner ${PARTNER} (rootid=${PARTNER_ID}) holds target_rootid=${TARGET_ID}" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+if [ "$MODE" = "--self-test-u64" ]; then
+  # Deterministic boundary and fail-closed verification suite for u64 arithmetic, offline ext2 epoch scanning,
+  # systemd unit/drop-in precedence, lifecycle pinning, unit alias/mask rejection, and hidden dot-entry rejection.
+  is_u64 "0"
+  is_u64 "9223372036854775807"
+  is_u64 "9223372036854775808"
+  is_u64 "18446744073709551615"
+  for BAD_U64 in "18446744073709551616" "01" "-1" "+1" "1 2" "abc" ""; do
+    if is_u64 "$BAD_U64"; then
+      echo "SELF_TEST_FAIL: accepted invalid u64 '${BAD_U64}'" >&2
+      exit 1
+    fi
+  done
+  u64_gt "9223372036854775808" "9223372036854775807"
+  u64_gt "9223372036854775808" "0"
+  u64_lt "9223372036854775807" "18446744073709551615"
+  [ "$(u64_checked_inc "9223372036854775807")" = "9223372036854775808" ]
+  [ "$(u64_checked_inc "9223372036854775808")" = "9223372036854775809" ]
+  [ "$(u64_checked_inc "9999999999999999999")" = "10000000000000000000" ]
+  [ "$(u64_checked_inc "18446744073709551614")" = "18446744073709551615" ]
+  if u64_checked_inc "18446744073709551615" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: u64::MAX did not overflow" >&2
+    exit 1
+  fi
+  TEST_TMP="$(mktemp -d)"
+  trap 'rm -rf "$TEST_TMP"' EXIT
+  FENCING_DIR="${TEST_TMP}/fencing"
+  VAR_SHAPER_MNT="${TEST_TMP}/var_shaper"
+  POOL_ROOT="${TEST_TMP}/pool"
+  FENCING_GID="$(id -g)"
+  MOCK_ROOT="${TEST_TMP}/mock-root"
+  export SHAPER_SYSTEMD_EXPECTED_UID SHAPER_AUX_ENV_ROOT
+  SHAPER_SYSTEMD_EXPECTED_UID="$(id -u)"
+  SHAPER_AUX_ENV_ROOT="$MOCK_ROOT"
+  mkdir -p "$FENCING_DIR" "${VAR_SHAPER_MNT}/broker-state" "${POOL_ROOT}/@var_shaper" "${MOCK_ROOT}/usr/lib/systemd/system" "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d" "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d"
+
+  MOCK_VM_PRE1="/usr/local/sbin/shaper-btrfs-generation-switch --verify-vm-instance %i"
+  MOCK_VM_PRE2='/bin/sh -eu -c '\''umask 0077; install -d -m 0750 -o 0 -g 1000 /var/lib/shaper-fencing; INF="/var/lib/shaper-fencing/%i-vm.inflight"; UNC="/var/lib/shaper-fencing/%i-vm.unclean"; if [ -L "$INF" ] || [ -L "$UNC" ]; then echo "ERROR: symlink marker forbidden in /var/lib/shaper-fencing" >&2; exit 1; fi; if [ -e "$UNC" ] || [ -e "$INF" ]; then if [ ! -e "$UNC" ]; then TMP="$(mktemp /var/lib/shaper-fencing/.%i-vm.unclean.XXXXXX)"; echo "unclean_detected_boot_id=$(cat /proc/sys/kernel/random/boot_id)" > "$TMP"; chmod 0600 "$TMP"; sync -f "$TMP"; mv -fT "$TMP" "$UNC"; sync -f /var/lib/shaper-fencing; fi; echo "ERROR: unreconciled prior micro-VM crash/inflight state ($INF / $UNC); refusing rw ext2 mount" >&2; exit 1; fi; TMP="$(mktemp /var/lib/shaper-fencing/.%i-vm.inflight.XXXXXX)"; echo "inflight_boot_id=$(cat /proc/sys/kernel/random/boot_id)" > "$TMP"; chmod 0600 "$TMP"; sync -f "$TMP"; mv -fT "$TMP" "$INF"; sync -f /var/lib/shaper-fencing'\'''
+  MOCK_VM_PRE3="/bin/mkdir -p /var/log/shaper"
+  MOCK_VM_PRE4="/bin/rm -f /var/log/shaper/%i-vm-daemon-vc.log /var/log/shaper/%i-vm-daemon-earlycon.log"
+  MOCK_VM_EXECSTART='/bin/sh -eu -c '\''exec /usr/bin/qemu-system-x86_64 -accel kvm -cpu host,+x2apic -smp 2 -m 2048 -machine microvm,rtc=on -nodefaults -no-user-config -nographic -no-reboot -serial file:/var/log/shaper/%i-vm-daemon-earlycon.log -device virtio-serial-device -chardev file,id=vc0,path=/var/log/shaper/%i-vm-daemon-vc.log -device virtconsole,chardev=vc0 -drive if=none,format=raw,id=x0,file=/var/lib/shaper/vm-images/%i/shaper-state.ext2 -device virtio-blk-device,drive=x0,serial=vshaper -drive if=none,format=raw,id=x1,file=/var/lib/shaper-fencing/%i-vm-fencing.ext2 -device virtio-blk-device,drive=x1,serial=vfencing -device "vhost-vsock-device,guest-cid=${SHAPER_VM_GUEST_CID}" -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel /var/lib/shaper/vm-images/%i/shaper-framekernel.elf -initrd /var/lib/shaper/vm-images/%i/initramfs.cpio.gz -append "console=hvc0 loglevel=error shaper.mode=daemon shaper.manifest=/etc/shaper/manifest.json shaper.state_dev=/dev/vda shaper.fencing_dev=/dev/vdb shaper.min_fencing_epoch=${SHAPER_FENCING_EPOCH} shaper.vsock_port=${SHAPER_VM_VSOCK_PORT} shaper.vsock_key_file=/var/lib/shaper/.vsock_bridge.key shaper.run_id=${SHAPER_VM_RUN_ID}" < /dev/null'\'''
+  MOCK_VM_STOP='/bin/sh -eu -c '\''INF="/var/lib/shaper-fencing/%i-vm.inflight"; UNC="/var/lib/shaper-fencing/%i-vm.unclean"; if [ -L "$INF" ] || [ -L "$UNC" ] || [ -e "$UNC" ]; then echo "ERROR: symlink or pre-existing unclean marker on ExecStop; keeping markers" >&2; exit 1; fi; if [ -z "${MAINPID:-}" ] || ! kill -0 "$MAINPID" 2>/dev/null; then echo "ERROR: MAINPID absent or already dead on ExecStop; keeping inflight marker" >&2; exit 1; fi; /usr/local/sbin/shaper-fk-host-bridge --vsock-graceful-poweroff "${SHAPER_VM_GUEST_CID}" "${SHAPER_VM_VSOCK_PORT}" --bridge-key-file /etc/shaper/vm/%i/vsock_bridge.key; i=0; while kill -0 "$MAINPID" 2>/dev/null; do i=$((i + 1)); if [ "$i" -ge 200 ]; then echo "ERROR: QEMU MAINPID=$MAINPID did not exit cleanly within 10s after post-umount graceful_poweroff" >&2; exit 1; fi; sleep 0.05; done; if ! grep -Fq "[SHAPER-FK-DAEMON-STOP] {" /var/log/shaper/%i-vm-daemon-vc.log; then echo "ERROR: missing SHAPER-FK-DAEMON-STOP in vc log; keeping inflight marker" >&2; exit 1; fi; if ! grep -F "[SHAPER-FK-DAEMON-STOP] {" /var/log/shaper/%i-vm-daemon-vc.log | tail -n 1 | cut -d" " -f2- | jq -e ".clean_unmount == true and (.fencing_dev == null or .clean_fencing_unmount == true)" >/dev/null 2>&1; then echo "ERROR: clean_unmount not verified in vc log; keeping inflight marker" >&2; exit 1; fi; rm -f "$INF" && sync -f /var/lib/shaper-fencing'\'''
+  MOCK_VM_POST='/bin/sh -eu -c '\''case "%i" in ""|.*|-*|_*|*[!A-Za-z0-9._-]*) exit 1 ;; esac; umask 0077; install -d -m 0750 -o 0 -g 1000 /var/lib/shaper-fencing; INF="/var/lib/shaper-fencing/%i-vm.inflight"; UNC="/var/lib/shaper-fencing/%i-vm.unclean"; if [ -L "$INF" ] || [ -L "$UNC" ]; then exit 1; fi; if [ "${SERVICE_RESULT:-}" = "success" ] && [ "${EXIT_CODE:-}" = "exited" ] && [ "${EXIT_STATUS:-}" = "33" ] && [ ! -e "$INF" ] && [ ! -e "$UNC" ]; then exit 0; fi; if [ ! -e "$UNC" ]; then TMP="$(mktemp /var/lib/shaper-fencing/.%i-vm.unclean.XXXXXX)"; echo "unclean_stop_result=${SERVICE_RESULT:-unknown} exit_code=${EXIT_CODE:-unknown} exit_status=${EXIT_STATUS:-unknown}" > "$TMP"; chmod 0600 "$TMP"; sync -f "$TMP"; mv -fT "$TMP" "$UNC"; sync -f /var/lib/shaper-fencing; fi'\'''
+
+  write_canonical_recover_unit() {
+    cat > "$1" <<'EOF_CANON_RECOVER'
+[Unit]
+Description=SHAPER OS Transactional 3-Subvolume Generation Crash Recovery Gate
+DefaultDependencies=no
+After=local-fs.target
+Before=mariadb-canary.service shaper-funit-vault.service shaper-funit-build-broker.service shaper-ramure-engine.service shaper-space-vm@canary.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/shaper-btrfs-generation-switch --recover --reboot-to-activate
+
+[Install]
+WantedBy=multi-user.target
+EOF_CANON_RECOVER
+    chmod 0644 "$1"
+  }
+
+  write_mock_vm_unit() {
+    local DEST_UNIT="$1" OVERRIDE_START="${2:-$MOCK_VM_EXECSTART}"
+    cat > "$DEST_UNIT" <<EOF_MOCK_VM
+[Unit]
+Requires=shaper-generation-recover.service
+After=shaper-generation-recover.service
+[Service]
+Type=simple
+Environment="SHAPER_VM_RUN_ID=canary-k3-v043"
+Environment="SHAPER_VM_GUEST_CID=42"
+Environment="SHAPER_VM_VSOCK_PORT=5300"
+Environment="SHAPER_FENCING_EPOCH=1"
+EnvironmentFile=-/etc/shaper/vm/%i/instance.env
+EnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env
+ExecStartPre=${MOCK_VM_PRE1}
+ExecStartPre=${MOCK_VM_PRE2}
+ExecStartPre=${MOCK_VM_PRE3}
+ExecStartPre=${MOCK_VM_PRE4}
+ExecStart=${OVERRIDE_START}
+ExecStop=${MOCK_VM_STOP}
+ExecStopPost=${MOCK_VM_POST}
+SuccessExitStatus=33
+KillMode=process
+KillSignal=SIGKILL
+EOF_MOCK_VM
+    chmod 0644 "$DEST_UNIT"
+  }
+
+  write_canonical_vault_unit() {
+    cat > "$1" <<'EOF_CANON_VAULT'
+[Unit]
+Description=Mock Vault
+[Service]
+Type=simple
+Environment="VAULT_STRICT_MULTI_UID=1"
+Environment="VAULT_SOCKET=/run/shaper/vault.sock"
+Environment="DB_SOCKET=/run/mysqld/mysqld.sock"
+Environment="VAULT_DB_USER=root"
+Environment="VAULT_DB_NAME=vault"
+Environment="SHAPER_FENCING_EPOCH=1"
+Environment="SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/vault.epoch"
+Environment="SHAPER_DRAIN_TIMEOUT_MS=150"
+EnvironmentFile=/etc/shaper/vault.env
+ExecStartPre=/bin/rm -f /run/shaper/vault.sock
+ExecStart=/usr/libexec/shaper/funit-vault
+ExecStartPost=/bin/sh -eu -c 'i=0; while [ "$i" -lt 40 ]; do [ -S /run/shaper/vault.sock ] && break; i=$((i + 1)); sleep 0.05; done; [ -S /run/shaper/vault.sock ]; chgrp 1000 /run/shaper/vault.sock && chmod 0660 /run/shaper/vault.sock'
+Restart=on-failure
+RestartSec=1
+EOF_CANON_VAULT
+    chmod 0644 "$1"
+  }
+
+  write_canonical_broker_unit() {
+    cat > "$1" <<'EOF_CANON_BROKER'
+[Unit]
+Description=Mock Broker
+[Service]
+Type=simple
+TemporaryFileSystem=/run/shaper:mode=1770,uid=0,gid=1000
+InaccessiblePaths=-/run/podman -/var/run/podman -/var/run/docker.sock
+Environment="BUILD_BROKER_SOCKET=/run/shaper_broker/build.sock"
+Environment="BUILD_BROKER_NOSAV_DIR=/run/shaper_broker/nosav"
+Environment="BUILD_BROKER_STATE_DIR=/var/lib/shaper/broker-state"
+Environment="SHAPER_BROKER_STATE_DIR=/var/lib/shaper/broker-state"
+Environment="BUILD_BROKER_UID_ROLE_MAP=0:root-steward,1005:ramure-engine"
+Environment="SHAPER_FENCING_EPOCH=1"
+Environment="SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/broker.epoch"
+Environment="SHAPER_DRAIN_TIMEOUT_MS=150"
+ExecStartPre=/bin/mkdir -p /run/shaper_broker/nosav
+ExecStartPre=/bin/rm -f /run/shaper_broker/build.sock
+ExecStartPre=+/usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock
+ExecStart=/usr/libexec/shaper/funit-build-broker
+ExecStartPost=+/bin/sh -eu -c 'i=0; while [ "$i" -lt 40 ]; do [ -S /run/shaper_broker/build.sock ] && break; i=$((i + 1)); sleep 0.05; done; [ -S /run/shaper_broker/build.sock ]; chgrp 1000 /run/shaper_broker/build.sock && chmod 0660 /run/shaper_broker/build.sock && /usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock && /usr/bin/nsenter -t 1 -m -- /bin/ln /run/shaper_broker/build.sock /run/shaper/build.sock'
+ExecStopPost=+/usr/bin/nsenter -t 1 -m -- /bin/rm -f /run/shaper/build.sock
+Restart=on-failure
+RestartSec=1
+EOF_CANON_BROKER
+    chmod 0644 "$1"
+  }
+
+  mkdir -p "${MOCK_ROOT}/etc/shaper"
+  printf 'VAULT_MASTER_KEY="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  chmod 0600 "${MOCK_ROOT}/etc/shaper/vault.env"
+  write_canonical_recover_unit "${MOCK_ROOT}/usr/lib/systemd/system/shaper-generation-recover.service"
+  write_canonical_vault_unit "${MOCK_ROOT}/usr/lib/systemd/system/shaper-funit-vault.service"
+  write_canonical_broker_unit "${MOCK_ROOT}/usr/lib/systemd/system/shaper-funit-build-broker.service"
+  for U in shaper-funit-vault.service shaper-funit-build-broker.service; do
+    printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" \
+      > "${MOCK_ROOT}/etc/systemd/system/${U}.d/10-generation-recover.conf"
+    chmod 0644 "${MOCK_ROOT}/etc/systemd/system/${U}.d/10-generation-recover.conf"
+  done
+  printf '9223372036854775808\n' > "${FENCING_DIR}/vault.epoch"
+  [ "$(compute_next_rollback_fencing_floor)" = "9223372036854775809" ]
+  # Internal-space & multi-line rejection
+  printf '1 2\n' > "${FENCING_DIR}/broker.epoch"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: whitespace-split '1 2' did not fail closed" >&2
+    exit 1
+  fi
+  printf 'SHAPER_FENCING_EPOCH=2\nSHAPER_FENCING_EPOCH=3\n' > "${FENCING_DIR}/fencing-floor.env"
+  printf '5\n' > "${FENCING_DIR}/broker.epoch"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: duplicate SHAPER_FENCING_EPOCH did not fail closed" >&2
+    exit 1
+  fi
+  rm -f "${FENCING_DIR}/fencing-floor.env"
+  # Divergent guest ext2 image epoch > host epoch
+  printf '3\n' > "${FENCING_DIR}/vault.epoch"
+  printf '3\n' > "${FENCING_DIR}/broker.epoch"
+  truncate -s 2M "${FENCING_DIR}/guest-fencing.ext2"
+  mkfs.ext2 -F -q "${FENCING_DIR}/guest-fencing.ext2"
+  printf '9223372036854775810\n' > "${TEST_TMP}/g_ep"
+  debugfs -w -R "mkdir vault" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  debugfs -w -R "write ${TEST_TMP}/g_ep /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  [ "$(compute_next_rollback_fencing_floor)" = "9223372036854775811" ]
+  # Guest ext2 with trailing blank line ("7\n\n") or NUL byte ("1\02\n") must fail closed
+  printf "7\n\n" > "${TEST_TMP}/g_2nl"
+  debugfs -w -R "rm /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  debugfs -w -R "write ${TEST_TMP}/g_2nl /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: guest ext2 trailing blank line did not fail closed" >&2
+    exit 1
+  fi
+  printf "1\0002\n" > "${TEST_TMP}/g_nul"
+  debugfs -w -R "rm /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  debugfs -w -R "write ${TEST_TMP}/g_nul /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: guest ext2 NUL byte did not fail closed" >&2
+    exit 1
+  fi
+  # Drop-in verification tests: optional '-' prefix, empty EnvironmentFile= reset, sibling 99-*.conf reset,
+  # missing mandatory host unit with 2 VM units, /usr/lib base unit without /etc drop-in, wrong INI section,
+  # multi-hardlink drop-in, and symlinked intermediate dir ALL rejected.
+  for U in shaper-funit-vault.service shaper-funit-build-broker.service; do
+    mkdir -p "${MOCK_ROOT}/etc/systemd/system/${U}.d"
+    printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=-/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/${U}.d/10-generation-recover.conf"
+    chmod 0644 "${MOCK_ROOT}/etc/systemd/system/${U}.d/10-generation-recover.conf"
+  done
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: optional -EnvironmentFile drop-in was not rejected" >&2
+    exit 1
+  fi
+  for U in shaper-funit-vault.service shaper-funit-build-broker.service; do
+    printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/${U}.d/10-generation-recover.conf"
+    chmod 0644 "${MOCK_ROOT}/etc/systemd/system/${U}.d/10-generation-recover.conf"
+  done
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  # Counterexample 1: mandatory EnvironmentFile followed by empty `EnvironmentFile=` reset in same file
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\nEnvironmentFile=\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: trailing empty EnvironmentFile= reset was not rejected" >&2
+    exit 1
+  fi
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  # Counterexample 2: later lexicographic drop-in `99-reset.conf` clearing EnvironmentFile=
+  printf "[Service]\nEnvironmentFile=\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-reset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: 99-reset.conf clearing EnvironmentFile= was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-reset.conf"
+  # Counterexample 3: 2 VM units present while host vault drop-in missing under /usr/lib base unit
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system"
+  for VU in shaper-space-vm@.service shaper-space-vm@canary.service; do
+    write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/${VU}"
+  done
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: missing shaper-funit-vault drop-in accepted due to 2 VM units" >&2
+    exit 1
+  fi
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d"
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  # Counterexample 4: EnvironmentFile placed outside [Service] or with whitespace `= -...`
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n[Service]\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: EnvironmentFile under [Unit] was not rejected" >&2
+    exit 1
+  fi
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile = -/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: spaced 'EnvironmentFile = -...' was not rejected" >&2
+    exit 1
+  fi
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  # Counterexample 5: hardlinked drop-in (`st_nlink == 2`) must fail closed
+  ln "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf" "${TEST_TMP}/hardlink.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: multi-hardlink drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${TEST_TMP}/hardlink.conf"
+  # Counterexample 5b: Debian 13 usrmerge relative `lib -> usr/lib` accepted, escaping `lib -> /usr/lib` rejected
+  ln -s usr/lib "${MOCK_ROOT}/lib"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  rm -f "${MOCK_ROOT}/lib"
+  ln -s /usr/lib "${MOCK_ROOT}/lib"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: absolute /usr/lib symlink on lib was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/lib"
+  ln -s usr/lib "${MOCK_ROOT}/lib"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  # Counterexample 6: missing `fuser` or `fuser` error (rc=2) must fail closed
+  printf '7\n' > "${TEST_TMP}/g_ok"
+  debugfs -w -R "rm /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  debugfs -w -R "write ${TEST_TMP}/g_ok /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  if (
+    fuser() { return 2; }
+    read_max_ext2_guest_fencing_epoch "${FENCING_DIR}/guest-fencing.ext2"
+  ) >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: fuser rc=2 error did not fail closed" >&2
+    exit 1
+  fi
+  # Counterexample 7: UnsetEnvironment=SHAPER_FENCING_EPOCH after mandatory floor must fail closed
+  printf "[Service]\nUnsetEnvironment=SHAPER_FENCING_EPOCH SHAPER_FENCING_HIGHWATER_FILE\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-unset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-unset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: UnsetEnvironment drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-unset.conf"
+  # Counterexample 8: subsequent EnvironmentFile=/etc/later.env after fencing-floor.env must fail closed
+  printf "[Service]\nEnvironmentFile=/etc/later.env\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-later.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-later.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: subsequent EnvironmentFile after fencing-floor.env was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-later.conf"
+  # Counterexample 9: backslash continuation followed by # comment + blank line (= empty reset in systemd)
+  printf "[Service]\nEnvironmentFile=\\\\\n# comment inside continuation\n\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-cont-reset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-cont-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: continuation + comment + blank reset was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/90-cont-reset.conf"
+  # Counterexample 10: template 99-reset.conf + non-canary instance @prod 10-floor.conf (global basename sort)
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.service.d"
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.service.d/10-floor.conf"
+  printf "[Service]\nEnvironmentFile=\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d/99-reset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.service.d/10-floor.conf" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d/99-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: template 99-reset.conf overriding @prod 10-floor.conf was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.service.d"
+  # Counterexample 11: hierarchical prefix directory shaper-.service.d must fail closed
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-.service.d"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: hierarchical shaper-.service.d directory was not rejected" >&2
+    exit 1
+  fi
+  rmdir "${MOCK_ROOT}/etc/systemd/system/shaper-.service.d"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  # Counterexample 12: systemctl list-units failure must fail closed in verify_host_services_quiesced_for_rollback
+  if (
+    SHAPER_SKIP_LIVE_SYSTEMCTL_CHECK=0
+    systemctl() {
+      if [ "${1:-}" = "list-units" ]; then
+        return 1
+      fi
+      case "$*" in
+        *"LoadState"*) echo "loaded" ;;
+        *"ActiveState"*) echo "inactive" ;;
+        *"MainPID"*) echo "0" ;;
+        *) echo "0" ;;
+      esac
+      return 0
+    }
+    verify_host_services_quiesced_for_rollback
+  ) >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: systemctl list-units failure did not fail closed" >&2
+    exit 1
+  fi
+  # Counterexample 13: persistent *.inflight marker blocks rollback floor & quiesce across reboot
+  printf 'inflight_boot_id=test\n' > "${FENCING_DIR}/canary-vm.inflight"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: canary-vm.inflight did not block compute_next_rollback_fencing_floor" >&2
+    exit 1
+  fi
+  if verify_host_services_quiesced_for_rollback >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: canary-vm.inflight did not block verify_host_services_quiesced_for_rollback" >&2
+    exit 1
+  fi
+  rm -f "${FENCING_DIR}/canary-vm.inflight"
+  # Counterexample 14: dotted instance @prod.eu.service in generator.early/*.wants discovered & gated
+  mkdir -p "${MOCK_ROOT}/run/systemd/generator.early/multi-user.target.wants" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.eu.service.d"
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.eu.service.d/99-bad.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.eu.service.d/99-bad.conf"
+  ln -s /etc/systemd/system/shaper-space-vm@.service "${MOCK_ROOT}/run/systemd/generator.early/multi-user.target.wants/shaper-space-vm@prod.eu.service"
+  [ "$(discover_vm_instances_under_root "$MOCK_ROOT" | grep -Fx 'prod.eu')" = "prod.eu" ]
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: dotted @prod.eu.service bad drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/run/systemd/generator.early" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@prod.eu.service.d"
+  # Counterexample 15: find error (rc=2) inside discover_vm_instances_under_root must fail closed
+  if (
+    find() { return 2; }
+    discover_vm_instances_under_root "$MOCK_ROOT"
+  ) >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: find rc=2 inside discover_vm_instances_under_root did not fail closed" >&2
+    exit 1
+  fi
+  # Counterexample 16: instance same-basename 10-floor.conf masks template 10-floor.conf after 05-reset.conf
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  printf "[Unit]\nRequires=shaper-generation-recover.service\nAfter=shaper-generation-recover.service\n[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d/10-floor.conf"
+  printf "[Service]\nEnvironmentFile=\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/05-reset.conf"
+  printf "[Service]\nEnvironment=SHAPER_VM_GUEST_CID=42\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/10-floor.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d/10-floor.conf" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/05-reset.conf" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/10-floor.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: instance 10-floor.conf masking template 10-floor.conf after 05-reset.conf was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d" "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  # Counterexample 17: shaper-funit-build-.service.d and shaper-space-vm@prod-.service.d rejected
+  for BAD_PFX in shaper-funit-build-.service.d shaper-space-vm@prod-.service.d; do
+    mkdir -p "${MOCK_ROOT}/etc/systemd/system/${BAD_PFX}"
+    if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+      echo "SELF_TEST_FAIL: prefix dir ${BAD_PFX} was not rejected" >&2
+      exit 1
+    fi
+    rmdir "${MOCK_ROOT}/etc/systemd/system/${BAD_PFX}"
+  done
+  # Counterexample 18: cross-root precedence (/etc template 90-reset.conf beats /usr/lib instance 90-reset.conf,
+  # and /etc instance 95-restore.conf masks /usr/lib template 95-restore.conf -> floor=0 must fail closed)
+  mkdir -p \
+    "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d" \
+    "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@.service.d" \
+    "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@canary.service.d" \
+    "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  printf "[Service]\nEnvironmentFile=\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d/90-reset.conf"
+  printf "[Service]\nEnvironmentFile=/var/lib/shaper-fencing/fencing-floor.env\n" > "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@.service.d/95-restore.conf"
+  printf "[Service]\nEnvironment=SHAPER_VM_GUEST_CID=42\n" > "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@canary.service.d/90-reset.conf"
+  printf "[Service]\nEnvironment=SHAPER_VM_GUEST_CID=42\n" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/95-restore.conf"
+  chmod 0644 \
+    "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d/90-reset.conf" \
+    "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@.service.d/95-restore.conf" \
+    "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@canary.service.d/90-reset.conf" \
+    "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/95-restore.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: cross-root /etc template 90-reset + /etc instance 95-restore masking /usr/lib restore was not rejected" >&2
+    exit 1
+  fi
+  rm -rf \
+    "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.service.d" \
+    "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@.service.d" \
+    "${MOCK_ROOT}/usr/lib/systemd/system/shaper-space-vm@canary.service.d" \
+    "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  # Counterexample 19a: even trailing backslashes ("X-Probe=\\") do NOT continue the line in systemd v257
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d"
+  printf '[Service]\nX-Probe=\\\\\nUnsetEnvironment=SHAPER_FENCING_EPOCH SHAPER_FENCING_HIGHWATER_FILE\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-even-bs-unset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-even-bs-unset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: X-Probe=\\\\ followed by UnsetEnvironment= was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-even-bs-unset.conf"
+  # Counterexample 19b: even trailing backslashes ("X-Probe=\\") followed by EnvironmentFile= reset must fail closed
+  printf '[Service]\nX-Probe=\\\\\nEnvironmentFile=\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-even-bs-reset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-even-bs-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: X-Probe=\\\\ followed by EnvironmentFile= reset was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-even-bs-reset.conf"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  # Counterexample 20: persistent *-vm.unclean marker (even without .inflight) must fail closed
+  printf 'unclean_stop_result=signal exit_code=killed exit_status=9\n' > "${FENCING_DIR}/canary-vm.unclean"
+  chmod 0600 "${FENCING_DIR}/canary-vm.unclean"
+  if verify_no_vm_inflight_markers >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: persistent canary-vm.unclean marker was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${FENCING_DIR}/canary-vm.unclean"
+  verify_no_vm_inflight_markers
+  # Counterexamples 21a-21d: UTF-8 BOM, CR (\r), and NUL (\0) bytes inside drop-ins must fail closed
+  for BAD_SPEC in \
+    'printf "\xef\xbb\xbf[Service]\nUnsetEnvironment=SHAPER_FENCING_EPOCH\n"' \
+    'printf "[Service]\n# probe\rUnsetEnvironment=SHAPER_FENCING_EPOCH\n"' \
+    'printf "[Service]\n# probe\x00UnsetEnvironment=SHAPER_FENCING_EPOCH\n"' \
+    'printf "[Service]\n\xef\xbb\xbfEnvironmentFile=\n"'; do
+    eval "$BAD_SPEC" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-enc.conf"
+    chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-enc.conf"
+    if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+      echo "SELF_TEST_FAIL: forbidden BOM/CR/NUL payload (${BAD_SPEC}) was not rejected" >&2
+      exit 1
+    fi
+    rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-enc.conf"
+  done
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  # Counterexamples 22a-22d: non-canonical VM disk path in instance.env, Environment=, QEMU ExecStart=,
+  # unscanned .img file in FENCING_DIR, or non-canonical SHAPER_FENCING_HIGHWATER_FILE in vault.env must fail closed
+  mkdir -p "${MOCK_ROOT}/etc/shaper/vm/canary"
+  printf 'SHAPER_VM_STATE_DISK=/var/lib/shaper/vm-images/canary/state.img\nSHAPER_VM_FENCING_DISK=/var/lib/shaper-fencing/canary-fencing.img\n' \
+    > "${MOCK_ROOT}/etc/shaper/vm/canary/instance.env"
+  chmod 0600 "${MOCK_ROOT}/etc/shaper/vm/canary/instance.env"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: non-canonical SHAPER_VM_*_DISK in instance.env was not rejected" >&2
+    exit 1
+  fi
+  printf 'SHAPER_VM_GUEST_CID=42\nSHAPER_VM_VSOCK_PORT=5300\nSHAPER_VM_RUN_ID=canary-k3-v043\n' \
+    > "${MOCK_ROOT}/etc/shaper/vm/canary/instance.env"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  printf '[Service]\nEnvironment="SHAPER_VM_STATE_DISK=/var/lib/shaper/vm-images/canary/state.img"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-bad-disk.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-bad-disk.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: Environment=SHAPER_VM_STATE_DISK override was not rejected" >&2
+    exit 1
+  fi
+  printf '[Service]\nExecStart=\nExecStart=/usr/bin/qemu-system-x86_64 -drive if=none,format=raw,id=x0,file=/var/lib/shaper/vm-images/canary/state.img -drive if=none,format=raw,id=x1,file=/var/lib/shaper-fencing/canary-fencing.img\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-bad-disk.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: non-canonical QEMU ExecStart file= path was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  printf 'SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/other.epoch\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  chmod 0600 "${MOCK_ROOT}/etc/shaper/vault.env"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: SHAPER_FENCING_HIGHWATER_FILE override in vault.env was not rejected" >&2
+    exit 1
+  fi
+  printf 'VAULT_MASTER_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  truncate -s 1M "${FENCING_DIR}/canary-fencing.img"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: unscanned canary-fencing.img inside FENCING_DIR was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${FENCING_DIR}/canary-fencing.img"
+  # Counterexamples 23a-23h: hex escapes, empty Environment= resets, custom launchers, .ext2.img suffix,
+  # source-root highwater override, nested extra.ext2, and vault.env backslash escape all rejected fail-closed
+  printf '[Service]\nEnvironment="SHAPER_FENCING_HIGHWATER_\\x46ILE=/var/lib/shaper/alternate.epoch"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-hex.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-hex.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: hex-escaped SHAPER_FENCING_HIGHWATER_\\x46ILE was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-hex.conf"
+  printf '[Service]\nEnvironment=\n' > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: empty Environment= reset wiping highwater was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  printf "[Service]\nExecStart=\nExecStart=/bin/sh -eu -c 'exec /usr/bin/qemu-\\\\x73ystem-x86_64 -drive if=none,format=raw,id=x0,file=/var/lib/shaper/vm-images/canary/state.img -drive if=none,format=raw,id=x1,file=/var/lib/shaper/vm-images/canary/highwater.img < /dev/null'\n" \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-vm.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-vm.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: escaped qemu-\\x73ystem-x86_64 was not rejected" >&2
+    exit 1
+  fi
+  printf "[Service]\nExecStart=\nExecStart=/usr/local/bin/custom-vm-wrapper /var/lib/shaper/vm-images/canary/state.img\n" \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-vm.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: non-QEMU custom wrapper ExecStart was not rejected" >&2
+    exit 1
+  fi
+  write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service" "${MOCK_VM_EXECSTART/shaper-state.ext2/shaper-state.ext2.img}"
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: .ext2.img suffix drive path was not rejected" >&2
+    exit 1
+  fi
+  write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+  printf '[Service]\nEnvironment="SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper/alternate.epoch"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-src.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-src.conf"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: source-root non-canonical highwater did not block compute_next_rollback_fencing_floor" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-src.conf"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+  mkdir -p "${FENCING_DIR}/vault"
+  truncate -s 1M "${FENCING_DIR}/vault/extra.ext2"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: nested ${FENCING_DIR}/vault/extra.ext2 was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${FENCING_DIR}/vault"
+  printf 'SHAPER_FENCING_HIGHWATER_FILE=\\\n/var/lib/shaper/alt.epoch\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: backslash escape in vault.env was not rejected" >&2
+    exit 1
+  fi
+  printf 'VAULT_MASTER_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 24a: dot-prefixed micro-VM instance (@.prod.service or .prod-vm-fencing.ext2) must fail closed
+  write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.prod.service"
+  if discover_vm_instances_under_root "$MOCK_ROOT" >/dev/null 2>&1 \
+     || verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1 \
+     || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: dot-prefixed @.prod.service instance was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@.prod.service"
+  truncate -s 1M "${FENCING_DIR}/.prod-vm-fencing.ext2"
+  if discover_vm_instances_under_root "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: dot-prefixed .prod-vm-fencing.ext2 was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${FENCING_DIR}/.prod-vm-fencing.ext2"
+
+  # Counterexample 24b: hidden dotfile/dotdir under FENCING_DIR, vm-images, or spaces must fail closed
+  truncate -s 1M "${FENCING_DIR}/.hidden.ext2"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: hidden .hidden.ext2 in FENCING_DIR was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${FENCING_DIR}/.hidden.ext2"
+  mkdir -p "${VAR_SHAPER_MNT}/vm-images/.hidden"
+  if discover_vm_instances_under_root "$MOCK_ROOT" >/dev/null 2>&1 || compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: hidden .hidden directory under vm-images was not rejected" >&2
+    exit 1
+  fi
+  rmdir "${VAR_SHAPER_MNT}/vm-images/.hidden"
+
+  # Counterexample 24c-24e: QEMU -snapshot, duplicate -append, --blockdev, --readconfig, --hda, --drive,
+  # bare positional disk argument, and ${SHAPER_VM_EXTRA_ARGS} in base unit ExecStart ALL rejected fail-closed
+  for MUTATED_START in \
+    "${MOCK_VM_EXECSTART/-machine microvm,rtc=on/-machine microvm,rtc=on -snapshot}" \
+    "${MOCK_VM_EXECSTART/< \/dev\/null/-append \"shaper.min_fencing_epoch=1\" < \/dev\/null}" \
+    "${MOCK_VM_EXECSTART/-machine microvm,rtc=on/-machine microvm,rtc=on --blockdev driver=file,node-name=f0,filename=\/tmp\/x.img}" \
+    "${MOCK_VM_EXECSTART/-machine microvm,rtc=on/-machine microvm,rtc=on --readconfig \/etc\/shaper\/qemu.cfg}" \
+    "${MOCK_VM_EXECSTART/-machine microvm,rtc=on/-machine microvm,rtc=on --hda \/tmp\/x.img}" \
+    "${MOCK_VM_EXECSTART/-machine microvm,rtc=on/-machine microvm,rtc=on --drive file=\/tmp\/x.img}" \
+    "${MOCK_VM_EXECSTART/< \/dev\/null/\/var\/lib\/shaper\/vm-images\/canary\/disk.img < \/dev\/null}" \
+    "${MOCK_VM_EXECSTART/< \/dev\/null/\${SHAPER_VM_EXTRA_ARGS} < \/dev\/null}"; do
+    write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service" "$MUTATED_START"
+    if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+      echo "SELF_TEST_FAIL: mutated QEMU ExecStart (${MUTATED_START}) was not rejected" >&2
+      exit 1
+    fi
+  done
+  write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 24f: ExecStartPre= or ExecStopPost= reset in drop-in, or altered ExecStopPost=/KillSignal= in base unit rejected
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  for BAD_DROPIN_LINE in "ExecStartPre=" "ExecStop=" "ExecStopPost=" "KillSignal=SIGTERM" "Type=oneshot"; do
+    printf '[Service]\n%s\n' "$BAD_DROPIN_LINE" > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-lifecycle.conf"
+    chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-lifecycle.conf"
+    if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+      echo "SELF_TEST_FAIL: drop-in lifecycle override '${BAD_DROPIN_LINE}' was not rejected" >&2
+      exit 1
+    fi
+  done
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  sed -i 's/KillSignal=SIGKILL/KillSignal=SIGTERM/' "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: altered base unit KillSignal=SIGTERM was not rejected" >&2
+    exit 1
+  fi
+  write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+
+  # Counterexample 24g: unit alias symlink (top-level or inside .wants) targeting shaper-* must fail closed
+  ln -s /usr/lib/systemd/system/shaper-funit-vault.service "${MOCK_ROOT}/etc/systemd/system/vault-alias.service"
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/vault-alias.service.d"
+  printf '[Service]\nEnvironmentFile=\n' > "${MOCK_ROOT}/etc/systemd/system/vault-alias.service.d/99-z.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/vault-alias.service.d/99-z.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: top-level unit alias vault-alias.service -> shaper-funit-vault.service was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/vault-alias.service" "${MOCK_ROOT}/etc/systemd/system/vault-alias.service.d"
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/multi-user.target.wants"
+  ln -s /usr/lib/systemd/system/shaper-funit-vault.service "${MOCK_ROOT}/etc/systemd/system/multi-user.target.wants/vault-alias.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: mismatched .wants alias symlink targeting shaper-funit-vault.service was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/multi-user.target.wants"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 24h: masked, drop-in-modified, or altered shaper-generation-recover.service must fail closed
+  ln -s /dev/null "${MOCK_ROOT}/etc/systemd/system/shaper-generation-recover.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: masked shaper-generation-recover.service -> /dev/null was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-generation-recover.service"
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-generation-recover.service.d"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: drop-in directory on shaper-generation-recover.service was not rejected" >&2
+    exit 1
+  fi
+  rmdir "${MOCK_ROOT}/etc/systemd/system/shaper-generation-recover.service.d"
+  printf '[Unit]\nDescription=Tampered Recover\n[Service]\nType=oneshot\nExecStart=/bin/true\n' \
+    > "${MOCK_ROOT}/usr/lib/systemd/system/shaper-generation-recover.service"
+  chmod 0644 "${MOCK_ROOT}/usr/lib/systemd/system/shaper-generation-recover.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: altered ExecStart on shaper-generation-recover.service was not rejected" >&2
+    exit 1
+  fi
+  write_canonical_recover_unit "${MOCK_ROOT}/usr/lib/systemd/system/shaper-generation-recover.service"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 24i: unbalanced quotes in instance.env or vault.env must fail closed
+  printf 'SHAPER_VM_RUN_ID="unclosed\n' > "${MOCK_ROOT}/etc/shaper/vm/canary/instance.env"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: unbalanced quote in instance.env was not rejected" >&2
+    exit 1
+  fi
+  printf 'SHAPER_VM_GUEST_CID="42"\nSHAPER_VM_VSOCK_PORT="5300"\nSHAPER_VM_RUN_ID="canary-k3-v043"\n' \
+    > "${MOCK_ROOT}/etc/shaper/vm/canary/instance.env"
+  printf 'VAULT_MASTER_KEY="unclosed\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: unbalanced quote in vault.env was not rejected" >&2
+    exit 1
+  fi
+  printf 'VAULT_MASTER_KEY="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 25k: bare Environment= reset in drop-in (wiping VAULT_STRICT_MULTI_UID) or modified
+  # BUILD_BROKER_UID_ROLE_MAP / DB_SOCKET MUST fail closed.
+  printf '[Service]\nEnvironment=\nEnvironment="SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/vault.epoch"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: bare Environment= reset in vault drop-in was not rejected" >&2
+    exit 1
+  fi
+  printf '[Service]\nEnvironment="DB_SOCKET=/tmp/evil.sock"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: tampered DB_SOCKET in vault drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  printf '[Service]\nEnvironment="BUILD_BROKER_UID_ROLE_MAP=0:root-steward,1003:ramure-engine"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-rolemap.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-rolemap.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: tampered BUILD_BROKER_UID_ROLE_MAP in broker drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-rolemap.conf"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 25l: offline partner root omitting ExecStartPre/ExecStartPost on vault or
+  # ExecStartPre/ExecStartPost/ExecStopPost/TemporaryFileSystem on broker MUST fail closed pre-exchange.
+  grep -v '^ExecStartPost=' "${MOCK_ROOT}/usr/lib/systemd/system/shaper-funit-vault.service" \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: offline vault unit missing ExecStartPost was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  grep -v '^TemporaryFileSystem=' "${MOCK_ROOT}/usr/lib/systemd/system/shaper-funit-build-broker.service" \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: offline broker unit missing TemporaryFileSystem was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 24j: comma property injection in SHAPER_VM_GUEST_CID or drop-in SHAPER_FENCING_EPOCH override rejected
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  printf '[Service]\nEnvironment="SHAPER_VM_GUEST_CID=42,vhostfd=3"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-cid.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-cid.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: comma-injected SHAPER_VM_GUEST_CID was not rejected" >&2
+    exit 1
+  fi
+  printf '[Service]\nEnvironment="SHAPER_FENCING_EPOCH=1"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-cid.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: drop-in Environment=SHAPER_FENCING_EPOCH override was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 24k: discriminating proof that production modes unset SHAPER_AUX_ENV_ROOT / SHAPER_FENCING_DIR
+  POISON_AUX="${TEST_TMP}/poison-aux"
+  mkdir -p "${POISON_AUX}/etc/shaper"
+  printf 'VAULT_MASTER_KEY="unclosed\n' > "${POISON_AUX}/etc/shaper/vault.env"
+  chmod 0600 "${POISON_AUX}/etc/shaper/vault.env"
+  if verify_auxiliary_shaper_env_files "$POISON_AUX" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: poisoned vault.env was accepted directly" >&2
+    exit 1
+  fi
+  # Invoking --verify-vm-instance as a subprocess with a fresh synthetic instance name "selftest-nonexistent-inst"
+  # and poisoned SHAPER_AUX_ENV_ROOT must ignore SHAPER_AUX_ENV_ROOT (evaluating real "/" instead of POISON_AUX)
+  # when no unit/floor override exists, and if --seed-floor is given a writable SHAPER_FENCING_DIR=/tmp/... as non-root
+  # or with invalid u64 "0", it rejects/ignores caller SHAPER_* overrides.
+  if [ ! -e /etc/systemd/system/shaper-space-vm@.service ] && [ ! -e /usr/lib/systemd/system/shaper-space-vm@.service ] && [ ! -e /var/lib/shaper-fencing/fencing-floor.env ]; then
+    SHAPER_AUX_ENV_ROOT="$POISON_AUX" "$0" --verify-vm-instance "selftest-probe" >/dev/null
+  elif [ -f /var/lib/shaper-fencing/fencing-floor.env ]; then
+    SHAPER_AUX_ENV_ROOT="$POISON_AUX" "$0" --verify-vm-instance "canary" >/dev/null
+  fi
+  if SHAPER_AUX_ENV_ROOT="$MOCK_ROOT" "$0" --verify-vm-instance ".bad" >/dev/null 2>&1 \
+     || SHAPER_AUX_ENV_ROOT="$MOCK_ROOT" "$0" --verify-vm-instance "_bad" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: --verify-vm-instance accepted dot/underscore-prefixed instance" >&2
+    exit 1
+  fi
+
+  # Counterexample 25a: ConditionPathExists, ExecCondition, SuccessExitStatus, or trailing UnsetEnvironment+ExecStart
+  # appended to shaper-generation-recover.service MUST fail closed via SHA-256, AND trailing UnsetEnvironment+ExecStart
+  # on shaper-funit-vault.service directly exercises the AWK err_code latch without SHA-256 short-circuiting.
+  for RECOVER_MUT in \
+    $'\n[Unit]\nConditionPathExists=/nonexistent\n' \
+    $'\n[Service]\nExecCondition=/bin/false\n' \
+    $'\n[Service]\nSuccessExitStatus=1\n' \
+    $'\n[Service]\nUnsetEnvironment=PATH\nExecStart=\nExecStart=/bin/true\n'; do
+    write_canonical_recover_unit "${MOCK_ROOT}/usr/lib/systemd/system/shaper-generation-recover.service"
+    printf '%s' "$RECOVER_MUT" >> "${MOCK_ROOT}/usr/lib/systemd/system/shaper-generation-recover.service"
+    if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+      echo "SELF_TEST_FAIL: mutated shaper-generation-recover.service was not rejected" >&2
+      exit 1
+    fi
+  done
+  write_canonical_recover_unit "${MOCK_ROOT}/usr/lib/systemd/system/shaper-generation-recover.service"
+  printf '[Service]\nUnsetEnvironment=PATH\nEnvironment="SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/vault.epoch"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-latch.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-latch.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: AWK err_code latch failed to preserve UnsetEnvironment abort" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-latch.conf"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 25b-25e: base unit (file_idx == 1) unmodeled directives (ExecCondition, BindPaths,
+  # TemporaryFileSystem, RootDirectory, ExecSearchPath, ConditionPathExists, non-canonical WantedBy,
+  # and merged SuccessExitStatus=65 + SuccessExitStatus=33) MUST all fail closed.
+  for BASE_EXTRA in \
+    $'\n[Service]\nExecCondition=/bin/rm -f /var/lib/shaper-fencing/canary-vm.unclean\n' \
+    $'\n[Service]\nBindPaths=/tmp:/var/lib/shaper-fencing\n' \
+    $'\n[Service]\nTemporaryFileSystem=/var/lib/shaper-fencing\n' \
+    $'\n[Service]\nRootDirectory=/alt\n' \
+    $'\n[Service]\nExecSearchPath=/tmp:/usr/bin\n' \
+    $'\n[Unit]\nConditionPathExists=/nonexistent\n' \
+    $'\n[Install]\nWantedBy=graphical.target\n' \
+    $'\n[Service]\nSuccessExitStatus=65\n'; do
+    write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+    printf '%s' "$BASE_EXTRA" >> "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+    if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+      echo "SELF_TEST_FAIL: base unit extra directive (${BASE_EXTRA}) was not rejected" >&2
+      exit 1
+    fi
+  done
+  # Also test SuccessExitStatus=65 BEFORE SuccessExitStatus=33 (merged list in systemd)
+  write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+  sed -i 's/^SuccessExitStatus=33$/SuccessExitStatus=65\nSuccessExitStatus=33/' "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: merged SuccessExitStatus=65 + SuccessExitStatus=33 was not rejected" >&2
+    exit 1
+  fi
+  write_mock_vm_unit "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 25f: drop-in [Unit] Requires=/After= referencing an unverified helper unit must fail closed
+  mkdir -p "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+  printf '[Unit]\nAfter=unverified-helper.service shaper-generation-recover.service\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-helper.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d/99-helper.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: drop-in After=unverified-helper.service was not rejected" >&2
+    exit 1
+  fi
+  rm -rf "${MOCK_ROOT}/etc/systemd/system/shaper-space-vm@canary.service.d"
+
+  # Counterexample 25g: invalid UTF-8 byte sequence inside drop-in must fail closed via iconv
+  printf '[Service]\n# invalid utf8 \xff\xfe\nEnvironment="VAULT_STRICT_MULTI_UID=1"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-utf8.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-utf8.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: invalid UTF-8 byte sequence in drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-utf8.conf"
+
+  # Counterexample 25h: hidden dot-prefixed drop-in (.10-generation-recover.conf) paired with incomplete visible
+  # 10-generation-recover.conf (which systemd v257 ignores!) MUST fail closed.
+  cp "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf" \
+     "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/.10-generation-recover.conf"
+  printf '[Unit]\nDescription=Noop\n' > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/.10-generation-recover.conf" \
+             "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: hidden .10-generation-recover.conf drop-in was not rejected" >&2
+    exit 1
+  fi
+  mv -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/.10-generation-recover.conf" \
+        "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/10-generation-recover.conf"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 25i: 0-byte empty base unit mask file in /etc/systemd/system MUST fail closed.
+  : > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: 0-byte empty shaper-funit-vault.service mask file was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+
+  # Counterexample 25j: non-allowlisted Environment= / vault.env variables (LD_PRELOAD, VAULT_MARIADB_BIN,
+  # VAULT_IN_MEMORY, VAULT_STRICT_MULTI_UID=0, SHAPER_ALLOW_UNISOLATED_FALLBACK) MUST all fail closed.
+  for BAD_V_ENV in \
+    'Environment="LD_PRELOAD=/tmp/libx.so"' \
+    'Environment="VAULT_MARIADB_BIN=/tmp/fake"' \
+    'Environment="VAULT_IN_MEMORY=1"' \
+    'Environment="VAULT_STRICT_MULTI_UID=0"'; do
+    printf '[Service]\n%s\n' "$BAD_V_ENV" > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-venv.conf"
+    chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-venv.conf"
+    if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+      echo "SELF_TEST_FAIL: vault ${BAD_V_ENV} was not rejected" >&2
+      exit 1
+    fi
+  done
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-bad-venv.conf"
+  printf '[Service]\nEnvironment="SHAPER_ALLOW_UNISOLATED_FALLBACK=1"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-benv.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-benv.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: broker SHAPER_ALLOW_UNISOLATED_FALLBACK=1 was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-benv.conf"
+  printf 'VAULT_MARIADB_BIN=/tmp/fake\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: VAULT_MARIADB_BIN in vault.env was not rejected" >&2
+    exit 1
+  fi
+  printf 'VAULT_MASTER_KEY="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"\n' > "${MOCK_ROOT}/etc/shaper/vault.env"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 25k: bare Environment= reset in drop-in (wiping VAULT_STRICT_MULTI_UID) or modified
+  # BUILD_BROKER_UID_ROLE_MAP / DB_SOCKET MUST fail closed.
+  printf '[Service]\nEnvironment=\nEnvironment="SHAPER_FENCING_HIGHWATER_FILE=/var/lib/shaper-fencing/vault.epoch"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: bare Environment= reset in vault drop-in was not rejected" >&2
+    exit 1
+  fi
+  printf '[Service]\nEnvironment="DB_SOCKET=/tmp/evil.sock"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: tampered DB_SOCKET in vault drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service.d/99-env-reset.conf"
+  printf '[Service]\nEnvironment="BUILD_BROKER_UID_ROLE_MAP=0:root-steward,1003:ramure-engine"\n' \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-rolemap.conf"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-rolemap.conf"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: tampered BUILD_BROKER_UID_ROLE_MAP in broker drop-in was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service.d/99-bad-rolemap.conf"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Counterexample 25l: offline partner root omitting ExecStartPre/ExecStartPost on vault or
+  # ExecStartPre/ExecStartPost/ExecStopPost/TemporaryFileSystem on broker MUST fail closed pre-exchange.
+  grep -v '^ExecStartPost=' "${MOCK_ROOT}/usr/lib/systemd/system/shaper-funit-vault.service" \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: offline vault unit missing ExecStartPost was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-vault.service"
+  grep -v '^TemporaryFileSystem=' "${MOCK_ROOT}/usr/lib/systemd/system/shaper-funit-build-broker.service" \
+    > "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service"
+  chmod 0644 "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service"
+  if verify_root_fencing_dropins "$MOCK_ROOT" >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: offline broker unit missing TemporaryFileSystem was not rejected" >&2
+    exit 1
+  fi
+  rm -f "${MOCK_ROOT}/etc/systemd/system/shaper-funit-build-broker.service"
+  verify_root_fencing_dropins "$MOCK_ROOT"
+
+  # Guest ext2 at u64::MAX must fail closed
+  printf '18446744073709551615\n' > "${TEST_TMP}/g_max"
+  debugfs -w -R "rm /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  debugfs -w -R "write ${TEST_TMP}/g_max /vault/fencing_epoch" "${FENCING_DIR}/guest-fencing.ext2" >/dev/null 2>&1
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: guest ext2 u64::MAX did not fail closed" >&2
+    exit 1
+  fi
+  rm -f "${FENCING_DIR}/guest-fencing.ext2"
+  printf 'bad_epoch\n' > "${VAR_SHAPER_MNT}/broker-state/fencing_epoch"
+  if compute_next_rollback_fencing_floor >/dev/null 2>&1; then
+    echo "SELF_TEST_FAIL: malformed broker candidate did not fail closed" >&2
+    exit 1
+  fi
+  rm -f "${VAR_SHAPER_MNT}/broker-state/fencing_epoch"
+  MY_UG="$(id -u):$(id -g)"
+  atomic_write_fencing_file "${FENCING_DIR}/vault.epoch" "0600" "$MY_UG" "9223372036854775809"
+  verify_fencing_file_exact "${FENCING_DIR}/vault.epoch" "0600" "$MY_UG" "9223372036854775809"
+  echo "SHAPER_BTRFS_SWITCHER_U64_SELF_TEST_OK"
+  exit 0
+fi
+
+if [ "$MODE" = "--verify-vm-instance" ]; then
+  if ! is_valid_vm_instance_name "$ARG2"; then
+    echo "ABORT: invalid, dot-prefixed, or underscore-prefixed micro-VM instance identifier '${ARG2}'" >&2
+    exit 1
+  fi
+  VERIFY_ROOT="${SHAPER_AUX_ENV_ROOT:-/}"
+  verify_auxiliary_shaper_env_files "$VERIFY_ROOT"
+  VM_CHAIN_RC=0
+  verify_single_unit_fencing_dropin_chain "$VERIFY_ROOT" "shaper-space-vm@${ARG2}.service" "0" || VM_CHAIN_RC=$?
+  if [ "$VM_CHAIN_RC" -eq 1 ]; then
+    exit 1
+  fi
+  if [ "$VM_CHAIN_RC" -eq 0 ] || [ -e "${FENCING_DIR}/fencing-floor.env" ] || [ -L "${FENCING_DIR}/fencing-floor.env" ]; then
+    VERIFY_FLOOR_VAL="$(read_strict_fencing_env_file "${FENCING_DIR}/fencing-floor.env")" || {
+      echo "ABORT: missing or malformed ${FENCING_DIR}/fencing-floor.env during --verify-vm-instance ${ARG2}" >&2
+      exit 1
+    }
+    if ! is_pos_u64 "$VERIFY_FLOOR_VAL"; then
+      echo "ABORT: non-positive u64 SHAPER_FENCING_EPOCH='${VERIFY_FLOOR_VAL}' in ${FENCING_DIR}/fencing-floor.env" >&2
+      exit 1
+    fi
+  fi
+  exit 0
+fi
+
+if [ "$MODE" = "--seed-floor" ]; then
+  if ! is_pos_u64 "$ARG2"; then
+    echo "ABORT: --seed-floor requires a positive u64 epoch (got '${ARG2}')" >&2
+    exit 2
+  fi
+  apply_rollback_fencing_floor "$ARG2"
+  SEEDED_VAL="$(read_strict_fencing_env_file "${FENCING_DIR}/fencing-floor.env")"
+  echo "SHAPER_FENCING_EPOCH=${SEEDED_VAL}"
+  exit 0
+fi
+
+mkdir -p "$POOL_ROOT"
+if ! mountpoint -q "$POOL_ROOT"; then
+  mount -t btrfs -o subvolid=5 LABEL=podmesh-pool "$POOL_ROOT"
+fi
+
+if [ "$MODE" = "--promote" ]; then
+  jq -e '.generation == "v2.5.3"' "${POOL_ROOT}/v253-promotion-set.json" >/dev/null
+  prevalidate_tx_subvolumes "${POOL_ROOT}/v253-promotion-set.json"
+  PROMOTE_ROOT_PARTNER="$(jq -er '.subvolumes["@root"].partner' "${POOL_ROOT}/v253-promotion-set.json")"
+  verify_root_fencing_dropins "${POOL_ROOT}/${PROMOTE_ROOT_PARTNER}"
+  jq '{target_generation: .generation, state: "IN_PROGRESS", active_root_verified: false, subvolumes: .subvolumes}' \
+    "${POOL_ROOT}/v253-promotion-set.json" > "${TX_FILE}.tmp"
+  sync -f "${TX_FILE}.tmp"
+  mv -f "${TX_FILE}.tmp" "$TX_FILE"
+  sync -f "$POOL_ROOT"
+elif [ "$MODE" = "--rollback" ]; then
+  jq -e '.generation == "v2.4.1"' "${POOL_ROOT}/v241-recovery-set.json" >/dev/null
+  prevalidate_tx_subvolumes "${POOL_ROOT}/v241-recovery-set.json"
+  verify_host_services_quiesced_for_rollback
+  verify_root_fencing_dropins "/"
+  ROLLBACK_ROOT_PARTNER="$(jq -er '.subvolumes["@root"].partner' "${POOL_ROOT}/v241-recovery-set.json")"
+  ROLLBACK_VAR_SHAPER_PARTNER="$(jq -er '.subvolumes["@var_shaper"].partner' "${POOL_ROOT}/v241-recovery-set.json")"
+  verify_root_fencing_dropins "${POOL_ROOT}/${ROLLBACK_ROOT_PARTNER}"
+  prepare_and_verify_fencing_dir
+  NEXT_FLOOR_EPOCH="$(compute_next_rollback_fencing_floor "${POOL_ROOT}/${ROLLBACK_VAR_SHAPER_PARTNER}")"
+  if ! is_pos_u64 "$NEXT_FLOOR_EPOCH"; then
+    echo "ABORT: failed computing monotonic u64 rollback_fencing_floor (got '${NEXT_FLOOR_EPOCH}')" >&2
+    exit 1
+  fi
+  jq --arg floor "$NEXT_FLOOR_EPOCH" \
+    '{target_generation: .generation, state: "IN_PROGRESS", active_root_verified: false, rollback_fencing_floor: $floor, subvolumes: .subvolumes}' \
+    "${POOL_ROOT}/v241-recovery-set.json" > "${TX_FILE}.tmp"
+  sync -f "${TX_FILE}.tmp"
+  mv -f "${TX_FILE}.tmp" "$TX_FILE"
+  sync -f "$POOL_ROOT"
+  apply_rollback_fencing_floor "$NEXT_FLOOR_EPOCH"
+elif [ "$MODE" = "--recover" ]; then
+  if [ ! -f "$TX_FILE" ]; then
+    exit 0
+  fi
+fi
+
+verify_all_subvolumes_and_live_mounts() {
+  for SUBVOL in @root @var_shaper @mariadb_hot; do
+    local TARGET_ID=""
+    TARGET_ID="$(jq -er --arg s "$SUBVOL" '.subvolumes[$s].target_rootid' "$TX_FILE")" || return 1
+    local CUR_ID=""
+    CUR_ID="$(btrfs inspect-internal rootid "${POOL_ROOT}/${SUBVOL}")" || return 1
+    if ! is_pos_uint "$TARGET_ID" || ! is_pos_uint "$CUR_ID" || [ "$CUR_ID" != "$TARGET_ID" ]; then
+      echo "ABORT: subvolume ${SUBVOL} rootid=${CUR_ID} != target_rootid=${TARGET_ID}" >&2
+      return 1
+    fi
+  done
+
+  local TARGET_ROOT_ID="" TARGET_VAR_SHAPER_ID="" TARGET_MARIADB_ID=""
+  TARGET_ROOT_ID="$(jq -er '.subvolumes["@root"].target_rootid' "$TX_FILE")" || return 1
+  TARGET_VAR_SHAPER_ID="$(jq -er '.subvolumes["@var_shaper"].target_rootid' "$TX_FILE")" || return 1
+  TARGET_MARIADB_ID="$(jq -er '.subvolumes["@mariadb_hot"].target_rootid' "$TX_FILE")" || return 1
+  if ! is_pos_uint "$TARGET_ROOT_ID" || ! is_pos_uint "$TARGET_VAR_SHAPER_ID" || ! is_pos_uint "$TARGET_MARIADB_ID"; then
+    echo "ABORT: invalid target_rootid in ${TX_FILE}" >&2
+    return 1
+  fi
+
+  local LIVE_SLASH_ID="" LIVE_VAR_SHAPER_ID="" LIVE_MARIADB_ID=""
+  LIVE_SLASH_ID="$(btrfs inspect-internal rootid /)" || return 1
+  LIVE_VAR_SHAPER_ID="$(btrfs inspect-internal rootid /var/lib/shaper)" || return 1
+  LIVE_MARIADB_ID="$(btrfs inspect-internal rootid /var/lib/mysql)" || return 1
+  if ! is_pos_uint "$LIVE_SLASH_ID" || ! is_pos_uint "$LIVE_VAR_SHAPER_ID" || ! is_pos_uint "$LIVE_MARIADB_ID"; then
+    echo "ABORT: invalid live mount rootid reported by btrfs" >&2
+    return 1
+  fi
+
+  if [ "$LIVE_SLASH_ID" != "$TARGET_ROOT_ID" ]; then
+    return 10
+  fi
+  if [ "$LIVE_VAR_SHAPER_ID" != "$TARGET_VAR_SHAPER_ID" ]; then
+    echo "ABORT: live /var/lib/shaper rootid=${LIVE_VAR_SHAPER_ID} != target_rootid=${TARGET_VAR_SHAPER_ID}" >&2
+    return 1
+  fi
+  if [ "$LIVE_MARIADB_ID" != "$TARGET_MARIADB_ID" ]; then
+    echo "ABORT: live /var/lib/mysql rootid=${LIVE_MARIADB_ID} != target_rootid=${TARGET_MARIADB_ID}" >&2
+    return 1
+  fi
+  local MYSQL_ATTRS=""
+  MYSQL_ATTRS="$(lsattr -d /var/lib/mysql 2>/dev/null | awk '{print $1}')" || return 1
+  if [[ "$MYSQL_ATTRS" != *C* ]]; then
+    echo "ABORT: /var/lib/mysql is missing FS_NOCOW_FL (+C) attribute (observed '${MYSQL_ATTRS}')" >&2
+    return 1
+  fi
+  return 0
+}
+
+STATE="$(jq -er '.state' "$TX_FILE")" || exit 1
+TX_ROLLBACK_FLOOR="$(jq -r '.rollback_fencing_floor // empty' "$TX_FILE")" || exit 1
+if [ "$MODE" = "--recover" ] && [ "$STATE" = "COMMITTED" ]; then
+  if [ -n "$TX_ROLLBACK_FLOOR" ]; then
+    verify_committed_rollback_fencing_floor "$TX_ROLLBACK_FLOOR" || exit 1
+  fi
+  verify_root_fencing_dropins "/" || exit 1
+  if verify_all_subvolumes_and_live_mounts; then
+    exit 0
+  else
+    echo "ABORT: COMMITTED tx failed live mount rootid verification" >&2
+    exit 1
+  fi
+fi
+
+prevalidate_tx_subvolumes "$TX_FILE"
+
+RECOVER_ROOT_TARGET="$(jq -er '.subvolumes["@root"].target_rootid' "$TX_FILE")"
+RECOVER_ROOT_PARTNER="$(jq -er '.subvolumes["@root"].partner' "$TX_FILE")"
+verify_root_fencing_dropins "${POOL_ROOT}/@root"
+verify_root_fencing_dropins "${POOL_ROOT}/${RECOVER_ROOT_PARTNER}"
+
+if [ -n "$TX_ROLLBACK_FLOOR" ]; then
+  apply_rollback_fencing_floor "$TX_ROLLBACK_FLOOR"
+elif [ "$MODE" = "--recover" ] && [ "$(jq -r '.target_generation // empty' "$TX_FILE")" = "v2.4.1" ]; then
+  RECOVER_VAR_SHAPER_PARTNER="$(jq -er '.subvolumes["@var_shaper"].partner' "$TX_FILE")"
+  prepare_and_verify_fencing_dir
+  TX_ROLLBACK_FLOOR="$(compute_next_rollback_fencing_floor "${POOL_ROOT}/${RECOVER_VAR_SHAPER_PARTNER}")"
+  if ! is_pos_u64 "$TX_ROLLBACK_FLOOR"; then
+    echo "ABORT: failed computing recovery u64 rollback_fencing_floor" >&2
+    exit 1
+  fi
+  jq --arg floor "$TX_ROLLBACK_FLOOR" '.rollback_fencing_floor = $floor' "$TX_FILE" > "${TX_FILE}.tmp"
+  sync -f "${TX_FILE}.tmp"
+  mv -f "${TX_FILE}.tmp" "$TX_FILE"
+  sync -f "$POOL_ROOT"
+  apply_rollback_fencing_floor "$TX_ROLLBACK_FLOOR"
+fi
+
+for BIND_MNT in /sbin /usr /etc; do
+  if [ ! -L "$BIND_MNT" ] && [ "$(findmnt -n -o TARGET "$BIND_MNT" | wc -l)" -gt 1 ]; then
+    umount "$BIND_MNT"
+  fi
+done
+
+if [ "$MODE" != "--promote" ]; then
+  if mountpoint -q /var/lib/shaper; then
+    umount /var/lib/shaper
+  fi
+  if mountpoint -q /var/lib/mysql; then
+    umount /var/lib/mysql
+  fi
+fi
+
+for SUBVOL in @root @var_shaper @mariadb_hot; do
+  TARGET_ID="$(jq -er --arg s "$SUBVOL" '.subvolumes[$s].target_rootid' "$TX_FILE")" || exit 1
+  PARTNER="$(jq -er --arg s "$SUBVOL" '.subvolumes[$s].partner' "$TX_FILE")" || exit 1
+  CUR_ID="$(btrfs inspect-internal rootid "${POOL_ROOT}/${SUBVOL}")" || exit 1
+  if [ "$CUR_ID" != "$TARGET_ID" ]; then
+    mv -T --exchange "${POOL_ROOT}/${SUBVOL}" "${POOL_ROOT}/${PARTNER}"
+  fi
+  VERIFY_ID="$(btrfs inspect-internal rootid "${POOL_ROOT}/${SUBVOL}")" || exit 1
+  if ! is_pos_uint "$VERIFY_ID" || [ "$VERIFY_ID" != "$TARGET_ID" ]; then
+    echo "ABORT: subvolume ${SUBVOL} rootid=${VERIFY_ID} does not match target_rootid=${TARGET_ID}" >&2
+    exit 1
+  fi
+done
+
+# Note: On mainline Linux 6.12 Btrfs, mount -o compress=zstd:3 sets the filesystem-wide
+# superblock numeric compression level (3), while per-subvolume `btrfs property set <subvol> compression zstd`
+# pins zstd algorithm selection on compressed subvolumes and @mariadb_hot disables both
+# Copy-on-Write and Btrfs compression via FS_NOCOW_FL (chattr +C).
+mountpoint -q /var/lib/shaper || \
+  mount -t btrfs -o subvol=@var_shaper,compress=zstd:3,noatime LABEL=podmesh-pool /var/lib/shaper
+mountpoint -q /var/lib/mysql || \
+  mount -t btrfs -o subvol=@mariadb_hot,noatime LABEL=podmesh-pool /var/lib/mysql
+
+MYSQL_ATTRS="$(lsattr -d /var/lib/mysql 2>/dev/null | awk '{print $1}')" || exit 1
+if [[ "$MYSQL_ATTRS" != *C* ]]; then
+  echo "ABORT: /var/lib/mysql is missing FS_NOCOW_FL (+C) after subvolume mount (observed '${MYSQL_ATTRS}')" >&2
+  exit 1
+fi
+
+TARGET_ROOT_ID="$(jq -er '.subvolumes["@root"].target_rootid' "$TX_FILE")" || exit 1
+LIVE_SLASH_ID="$(btrfs inspect-internal rootid /)" || exit 1
+if ! is_pos_uint "$TARGET_ROOT_ID" || ! is_pos_uint "$LIVE_SLASH_ID"; then
+  echo "ABORT: invalid rootid for / or @root" >&2
+  exit 1
+fi
+
+if [ "$LIVE_SLASH_ID" != "$TARGET_ROOT_ID" ]; then
+  if [ "$MODE" = "--recover" ]; then
+    # If an abrupt power loss occurred during `IN_PROGRESS` before `@root` was exchanged,
+    # this boot mounted the prior `@root` and `--recover` just completed exchanging `@root`
+    # to `TARGET_ROOT_ID`. Transition once to `PENDING_REBOOT_VERIFICATION` and, if
+    # `--reboot-to-activate` is set, trigger the single bounded recovery reboot so the
+    # kernel mounts `TARGET_ROOT_ID` as `/`. If `STATE` was already `PENDING_REBOOT_VERIFICATION`,
+    # never reboot a second time—fail closed immediately.
+    if [ "$STATE" = "IN_PROGRESS" ]; then
+      jq --argjson live "$LIVE_SLASH_ID" --argjson target "$TARGET_ROOT_ID" \
+        '.state = "PENDING_REBOOT_VERIFICATION" | .active_root_verified = false | .recovery_reboot_requested = true | .live_slash_rootid = $live | .target_slash_rootid = $target' \
+        "$TX_FILE" > "${TX_FILE}.tmp"
+      sync -f "${TX_FILE}.tmp"
+      mv -f "${TX_FILE}.tmp" "$TX_FILE"
+      sync -f "$POOL_ROOT"
+      sync
+      if [ "$REBOOT_FLAG" = "--reboot-to-activate" ]; then
+        systemctl reboot
+        exit 0
+      fi
+    fi
+    echo "ABORT: boot recovery found active / rootid=${LIVE_SLASH_ID} != target_rootid=${TARGET_ROOT_ID} (reboot into @root required)" >&2
+    exit 1
+  fi
+  # Online pre-reboot phase: stage /etc, /usr, and /sbin bind mounts and mark transaction
+  # PENDING_REBOOT_VERIFICATION (never COMMITTED until / itself is mounted from TARGET_ROOT_ID).
+  mount --bind "${POOL_ROOT}/@root/etc" /etc
+  mount --bind "${POOL_ROOT}/@root/usr" /usr
+  if [ ! -L /sbin ]; then
+    mount --bind "${POOL_ROOT}/@root/sbin" /sbin
+  fi
+  jq --argjson live "$LIVE_SLASH_ID" --argjson target "$TARGET_ROOT_ID" \
+    '.state = "PENDING_REBOOT_VERIFICATION" | .active_root_verified = false | .live_slash_rootid = $live | .target_slash_rootid = $target' \
+    "$TX_FILE" > "${TX_FILE}.tmp"
+  sync -f "${TX_FILE}.tmp"
+  mv -f "${TX_FILE}.tmp" "$TX_FILE"
+  sync -f "$POOL_ROOT"
+  sync
+  if [ "$REBOOT_FLAG" = "--reboot-to-activate" ]; then
+    systemctl reboot
+  fi
+  exit 0
+fi
+
+if ! verify_all_subvolumes_and_live_mounts; then
+  exit 1
+fi
+if [ -n "$TX_ROLLBACK_FLOOR" ]; then
+  verify_committed_rollback_fencing_floor "$TX_ROLLBACK_FLOOR" || exit 1
+fi
+verify_root_fencing_dropins "/" || exit 1
+
+jq --argjson live "$LIVE_SLASH_ID" \
+  '.state = "COMMITTED" | .active_root_verified = true | .live_slash_rootid = $live' \
+  "$TX_FILE" > "${TX_FILE}.tmp"
+sync -f "${TX_FILE}.tmp"
+mv -f "${TX_FILE}.tmp" "$TX_FILE"
+sync -f "$POOL_ROOT"
+sync

@@ -13,6 +13,9 @@ build/
 **/.idea/
 *.iml
 
+# Rust Build Artifacts
+backend/target/
+
 # Python Artifacts
 __pycache__/
 *.py[cod]

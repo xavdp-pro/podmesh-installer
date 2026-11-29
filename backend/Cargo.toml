@@ -1,0 +1,27 @@
+[package]
+name = "podmesh-installerd"
+version = "2.5.3"
+edition = "2021"
+authors = ["Xavier DP <xavier@xavdp.pro>", "PodMesh Team"]
+description = "PodMesh Bare-Metal Appliance Installer Daemon (v2.5.3 Hardened AF_UNIX IPC & Two-Step Destructive Plan Guard)"
+license = "Apache-2.0"
+
+[lib]
+name = "podmesh_installerd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "podmesh-installerd"
+path = "src/bin/podmesh-installerd.rs"
+
+[[bin]]
+name = "podmesh-installer-cli"
+path = "src/bin/podmesh-installer-cli.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+blake3 = "1.5"
+hex = "0.4"
+rustix = { version = "1", features = ["net", "process"] }
+signal-hook = "0.3"

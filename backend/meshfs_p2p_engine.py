@@ -33,9 +33,9 @@ def load_nodes():
             pass
     # RFC 5737 documentation / WireGuard mesh fallback (Zero hardcoded lab IPs per Rule 0B)
     return [
-        {"id": "node-1", "host": "10.54.45.1", "name": "meshfs-p2p-node1"},
-        {"id": "node-2", "host": "10.54.45.2", "name": "meshfs-p2p-node2"},
-        {"id": "node-3", "host": "10.54.45.3", "name": "meshfs-p2p-node3"},
+        {"id": "node-1", "host": "198.51.100.1", "name": "meshfs-p2p-node1"},
+        {"id": "node-2", "host": "198.51.100.2", "name": "meshfs-p2p-node2"},
+        {"id": "node-3", "host": "198.51.100.3", "name": "meshfs-p2p-node3"},
     ]
 
 
@@ -208,7 +208,7 @@ if __name__ == "__main__":
     import socket
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect(('10.54.45.1', 1))
+        s.connect(('198.51.100.1', 1))
         local_ip = s.getsockname()[0]
     except Exception:
         local_ip = "127.0.0.1"

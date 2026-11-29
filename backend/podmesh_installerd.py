@@ -13,29 +13,43 @@ Gère :
 import os
 import sys
 import json
+import hashlib
 import socket
+import struct
 import subprocess
 import threading
 import time
 
-VERSION = "2.4.1"
+VERSION = "2.5.3"
+DEFAULT_SOCKET_DIR = "/run/podmesh"
+DEFAULT_SOCKET_PATH = "/run/podmesh/installer.sock"
+
+
+def verify_peer_credentials(conn, expected_uid=0):
+    """
+    Verifies the connecting Unix domain socket peer credentials via Linux SO_PEERCRED.
+    Only root (uid == 0 by default) is permitted to issue bare-metal installer commands.
+    """
+    ucred_size = struct.calcsize("3i")
+    raw_ucred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, ucred_size)
+    pid, uid, gid = struct.unpack("3i", raw_ucred)
+    if uid != expected_uid:
+        raise PermissionError(
+            f"SO_PEERCRED uid={uid} (pid={pid}, gid={gid}) rejected: uid={expected_uid} required"
+        )
+    return {"pid": pid, "uid": uid, "gid": gid}
 
 
 def _resolve_socket_path():
-    env_sock = os.environ.get("PODMESH_INSTALLER_SOCK")
-    if env_sock:
-        return env_sock
-    for candidate_dir in ("/run/shaper", "/run"):
-        try:
-            os.makedirs(candidate_dir, mode=0o755, exist_ok=True)
-            if os.access(candidate_dir, os.W_OK):
-                return os.path.join(
-                    candidate_dir,
-                    "installer.sock" if candidate_dir.endswith("shaper") else "podmesh-installer.sock",
-                )
-        except OSError:
-            continue
-    return "/tmp/podmesh-installer.sock"
+    env_sock = os.environ.get("PODMESH_INSTALLER_SOCK", DEFAULT_SOCKET_PATH)
+    if env_sock.startswith("/tmp/") or env_sock.startswith("/var/tmp/") or ".." in env_sock:
+        raise PermissionError(
+            "Insecure installer socket path in /tmp or /var/tmp is forbidden; use /run/podmesh/installer.sock"
+        )
+    sock_dir = os.path.dirname(env_sock) or DEFAULT_SOCKET_DIR
+    os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    return env_sock
 
 
 SOCKET_PATH = _resolve_socket_path()
@@ -93,16 +107,29 @@ class PodmeshInstallerService:
 
     def plan_partitioning(self, disks, raid_profile):
         """
-        Calcule le plan de partitionnement canonique :
-        - Part 1 : ESP EFI FAT32 (1024 Mo) - clonée/synchro sur chaque disque pour boot failover
-        - Part 2 : /boot Btrfs DUP / RAID1 (2048 Mo)
-        - Part 3 : Pool Btrfs MeshFS (Reste du disque) configuré selon le raid_profile choisi
+        Computes the canonical partitioning plan and deterministic plan_hash:
+        - Part 1 : ESP EFI FAT32 (1024 MiB) - mirrored across disks for boot failover
+        - Part 2 : /boot Btrfs DUP / RAID1 (2048 MiB)
+        - Part 3 : MeshFS Btrfs Pool (remaining disk) configured with raid_profile
         """
+        norm_disks = sorted(set(disks or []))
+        canonical = json.dumps(
+            {
+                "version": VERSION,
+                "disks": norm_disks,
+                "raid_profile": raid_profile,
+                "efi_size_mb": 1024,
+                "boot_size_mb": 2048,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        plan_hash = "sha256:" + hashlib.sha256(canonical).hexdigest()
         plan = {
-            "disks": disks,
+            "disks": norm_disks,
             "raid_profile": raid_profile,
             "efi_size_mb": 1024,
             "boot_size_mb": 2048,
+            "plan_hash": plan_hash,
             "subvolumes": [
                 {"name": "@root", "mount": "/", "compression": "zstd:3"},
                 {"name": "@var_shaper", "mount": "/var/lib/shaper", "compression": "zstd:1"},
@@ -111,6 +138,8 @@ class PodmeshInstallerService:
                 {"name": "@pmbs_backups", "mount": "/var/lib/pmbs", "compression": "zstd:6"}
             ]
         }
+        with self.lock:
+            self.state["active_plan_hash"] = plan_hash
         return plan
 
     def start_installation(self, config):
@@ -159,8 +188,14 @@ class PodmeshInstallerService:
         thread.daemon = True
         thread.start()
 
-    def handle_client(self, conn):
+    def handle_client(self, conn, expected_uid=0):
         try:
+            try:
+                verify_peer_credentials(conn, expected_uid=expected_uid)
+            except PermissionError as perm_err:
+                err_resp = {"status": "error", "message": str(perm_err)}
+                conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
+                return
             buffer = ""
             while True:
                 data = conn.recv(4096)
@@ -181,12 +216,27 @@ class PodmeshInstallerService:
                     elif cmd == "SCAN_DISKS":
                         disks = self.scan_disks()
                         resp["data"] = disks
-                    elif cmd == "START_INSTALL":
+                    elif cmd in ("PLAN", "PLAN_INSTALL"):
                         cfg = req.get("config", {})
-                        self.start_installation(cfg)
-                        resp["message"] = "Installation lancée en arrière-plan."
+                        plan = self.plan_partitioning(cfg.get("disks", []), cfg.get("raid_profile", "RAID1"))
+                        resp["plan"] = plan
+                        resp["plan_hash"] = plan["plan_hash"]
+                    elif cmd in ("START_INSTALL", "APPLY", "FORMAT_DISKS", "install", "format"):
+                        cfg = req.get("config", {})
+                        supplied_hash = req.get("plan_hash") or cfg.get("plan_hash")
+                        with self.lock:
+                            expected_hash = self.state.get("active_plan_hash")
+                        if not supplied_hash or not expected_hash or supplied_hash != expected_hash:
+                            resp = {
+                                "status": "error",
+                                "message": "Destructive operation rejected: valid plan_hash from prior PLAN step required.",
+                            }
+                        else:
+                            self.start_installation(cfg)
+                            resp["message"] = "Installation started in background."
+                            resp["plan_hash"] = expected_hash
                     else:
-                        resp = {"status": "error", "message": f"Commande inconnue: {cmd}"}
+                        resp = {"status": "error", "message": f"Unknown command: {cmd}"}
 
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
         except Exception as e:
@@ -195,12 +245,16 @@ class PodmeshInstallerService:
             conn.close()
 
     def run_server(self):
+        sock_dir = os.path.dirname(SOCKET_PATH) or DEFAULT_SOCKET_DIR
+        os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+        os.chmod(sock_dir, 0o700)
         if os.path.exists(SOCKET_PATH):
             os.remove(SOCKET_PATH)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
         server.listen(5)
-        self.log(f"podmesh-installerd actif sur socket Unix {SOCKET_PATH}")
+        self.log(f"podmesh-installerd v{VERSION} active on Unix socket {SOCKET_PATH} (0600)")
         self.scan_disks()
 
         while True:

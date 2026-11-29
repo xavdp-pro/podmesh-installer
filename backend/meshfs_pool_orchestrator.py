@@ -4,11 +4,11 @@ MeshFS Replicated Pool Engine (3-Node Topology)
 - Capacity: 10 GB Declared Quota
 - CAS Chunk size: 4 MB
 - Nodes:
-    Node 1: s0 (10.54.45.1)
-    Node 2: xt-a0 (10.54.45.2)
-    Node 3: p2 (10.54.45.3)
+    Node 1: s0 (198.51.100.1)
+    Node 2: node-b (198.51.100.2)
+    Node 3: p2 (198.51.100.3)
 - Invariant: Dual/Triple replication with BLAKE3 Merkle proofs
-- WireGuard Transport: 10.54.45.0/24 (Zero open public ports - GEM-001)
+- WireGuard Transport: 198.51.100.0/24 (Zero open public ports - GEM-001)
 """
 
 import os
@@ -23,9 +23,9 @@ def blake3_hex(data: bytes) -> str:
     return res.stdout.decode("ascii").strip()
 
 NODES = [
-    {"id": "node-1", "host": "10.54.45.1", "name": "s0"},
-    {"id": "node-2", "host": "10.54.45.2", "name": "xt-a0"},
-    {"id": "node-3", "host": "10.54.45.3", "name": "p2"}
+    {"id": "node-1", "host": "198.51.100.1", "name": "s0"},
+    {"id": "node-2", "host": "198.51.100.2", "name": "node-b"},
+    {"id": "node-3", "host": "198.51.100.3", "name": "p2"}
 ]
 
 POOL_META = {

@@ -1,8 +1,8 @@
-# PodMesh Bare-Metal Appliance Installer (`podmesh-installer`) — v2.4.1
+# PodMesh Bare-Metal Appliance Installer (`podmesh-installer`) — v2.5.3
 
 [**🤖 AI-First Headless Install & Config**](AI_INSTALL_AND_CONFIG.md) · [Intent](INTENT.md) · [Law](LAW.md) · [Lineage](LINEAGE.md) · [Agents](AGENTS.md)
 
-Autonomous Bare-Metal & Cross-Platform **Debian 13 ("Trixie") Appliance Installer** for **PodMesh / SHAPER OS**. Transitioning from the experimental v2.4.1 demonstrator into **v2.4.0 universal multi-storage architecture** (Proxmox VE + TrueNAS + Synology + Windows + Podman), featuring a **100% headless-capable Python Unix-Socket Installer Daemon (`/tmp/podmesh-installer.sock` JSON IPC)** for autonomous AI agents (see **[`AI_INSTALL_AND_CONFIG.md`](AI_INSTALL_AND_CONFIG.md)**), **MeshFS FastCDC / BLAKE3 & Atomic Chunk Pools**, **WireGuard Dual-Hub sans SPOF network provisioning**, a deterministic **QEMU/KVM + SPICE + QMP automation testbench**, and an optional Flutter Linux GUI wizard.
+Autonomous Bare-Metal & Cross-Platform **Debian 13 ("Trixie") Appliance Installer** for **PodMesh / SHAPER OS v1.15**, featuring a **100% `#![forbid(unsafe_code)]` Safe-Rust Unix-Socket Installer Daemon (`podmesh-installerd` on `/run/podmesh/installer.sock` with `SO_PEERCRED` caller authentication and two-step `plan` -> `apply(plan_hash)` confirmation)** for autonomous AI agents (see **[`AI_INSTALL_AND_CONFIG.md`](AI_INSTALL_AND_CONFIG.md)**), **MeshFS FastCDC / BLAKE3 & Atomic Chunk Pools**, **WireGuard Dual-Hub sans SPOF network provisioning**, a deterministic **QEMU/KVM + SPICE + QMP automation testbench**, and an optional Flutter Linux GUI wizard.
 
 ---
 
@@ -11,10 +11,16 @@ Autonomous Bare-Metal & Cross-Platform **Debian 13 ("Trixie") Appliance Installe
 ```text
 podmesh-installer/
 ├── backend/
-│   ├── podmesh_installerd.py        # AF_UNIX JSON installer daemon (v2.4.1)
-│   ├── meshfs_p2p_engine.py         # WireGuard Dual-Hub FastCDC / BLAKE3 chunk engine
-│   └── meshfs_pool_orchestrator.py  # Replicated multi-platform MeshFS pool bootstrapper
-├── podmesh_installer_ui/            # Native Flutter Linux Desktop GUI (v2.4.0+1)
+│   ├── Cargo.toml                   # Safe-Rust podmesh-installerd crate (v2.5.3, #![forbid(unsafe_code)])
+│   └── src/
+│       ├── lib.rs                   # SO_PEERCRED, 2-step plan/apply, sysfs/mountinfo/Btrfs/ZFS guards, signed EFI PE/COFF verifier
+│       ├── main.rs                  # podmesh-installer-cli
+│       └── bin/podmesh-installerd.rs# Authoritative AF_UNIX JSON installer daemon (/run/podmesh/installer.sock)
+├── packaging/
+│   ├── build-deb-installer.sh       # Debian package builder (v2.5.3)
+│   ├── shaper-btrfs-generation-switch # Crash-recoverable transactional 3-subvolume generation switcher
+│   └── shaper-generation-recover.service # Early-boot systemd recovery unit
+├── podmesh_installer_ui/            # Native Flutter Linux Desktop GUI (v2.5.3+1)
 │   ├── lib/main.dart                # 4-step dark-mode appliance installation wizard
 │   ├── linux/                       # GTK/C++ Linux runner for Debian 13 Live ISO
 │   └── pubspec.yaml
@@ -24,37 +30,40 @@ podmesh-installer/
 
 ---
 
-## Canonical Storage & Partitioning Layout
+## Canonical Storage & Partitioning Layout (`podmesh-pool`)
 
-When `podmesh_installerd.py` executes `plan_partitioning(disks, raid_profile)`, each target disk is formatted with a redundant GPT layout and a Btrfs pool configured with the selected RAID profile (`RAID1` default, `RAID0`, `RAID5`, `RAID6`, or `SINGLE`):
+When `podmesh-installerd` executes `plan` and `apply(plan_hash)`, each target disk is verified against active system mounts (`/proc/self/mountinfo` `major:minor` + `/sys/dev/block/<maj>:<min>` + `slaves/*`, active Btrfs `/sys/fs/btrfs/*/devices/*`, and fail-closed rejection of active ZFS or unknown `major == 0` pooled mounts) and formatted with a 3-partition GPT layout and a Btrfs pool configured with the selected RAID profile (`RAID1` default, `RAID0`, `RAID10`, `RAID5`, `RAID6`, or `SINGLE`):
 
-1. **Partition 1 — EFI System Partition (ESP)**: `1024 MiB` FAT32, mirrored across all selected disks for hardware boot failover.
-2. **Partition 2 — `/boot`**: `2048 MiB` Btrfs `DUP` / `RAID1`.
-3. **Partition 3 — Btrfs MeshFS Appliance Pool**: Remainder of disks, containing four canonical subvolumes:
-   - `@root` mounted at `/` (`zstd:3`) — Debian 13 (Linux 6.12) root filesystem.
-   - `@var_shaper` mounted at `/var/run/shaper` (`zstd:1`) — SHAPER FUnit Unix Domain Sockets and runtime state.
-   - `@meshfs_cas` mounted at `/var/lib/meshfs/cas` (`zstd:3`) — 4 MiB BLAKE3 Content-Addressable Storage pool.
-   - `@pmbs_backups` mounted at `/var/lib/pmbs/snapshots` (`zstd:6`) — Deduplicated PMBS backup store.
+1. **Partition 1 — EFI System Partition (`PODMESH-EFI`)**: `1024 MiB` FAT32 (`mkfs.vfat -F 32 -n PODMESH_EFI`), populated with the verified signed x86_64 UEFI PE32+ Authenticode bootloader (`/EFI/BOOT/BOOTX64.EFI` and `/EFI/podmesh/grubx64.efi` + `/EFI/podmesh/grub.cfg`).
+2. **Partition 2 — `/boot` (`PODMESH-BOOT`)**: `2048 MiB` `ext4` (`mkfs.ext4 -F -L PODMESH_BOOT`).
+3. **Partition 3 — Btrfs Appliance Pool (`PODMESH-BTRFS`, `LABEL=podmesh-pool`)**: Remainder of disks, mounted with filesystem-wide `compress=zstd:3` (which sets the active numeric `zstd` level `3` on mainline Linux 6.12) and containing the **8 canonical sibling Btrfs subvolumes** directly under top-level `subvolid=5`:
+   - `@` mounted at `/.btrfs-toplevel` (`compression=zstd` property) — Operator staging subvolume.
+   - `@var` mounted at `/var` (`compression=zstd` property) — System logs, package state, and rollback-immune `/var/lib/shaper-fencing`.
+   - `@meshfs` mounted at `/meshfs` (`compression=zstd` property) — Mounted MeshFS namespace projection.
+   - `@root` mounted at `/` (`compression=zstd` property) — Debian 13 root filesystem.
+   - `@var_shaper` mounted at `/var/lib/shaper` (`compression=zstd` property) — SHAPER Spaces and organelle state.
+   - `@mariadb_hot` mounted at `/var/lib/mysql` (`none`, `nodatacow` `+C` verified via `chattr +C`, `lsattr -d`, and absent `btrfs.compression`) — MariaDB hot storage.
+   - `@meshfs_cas` mounted at `/var/lib/meshfs` (`compression=zstd` property) — 4 MiB BLAKE3 Content-Addressable Storage pool.
+   - `@pmbs_backups` mounted at `/var/lib/pmbs` (`compression=zstd` property) — Deduplicated PMBS encrypted backup store.
 
 ---
 
 ## Quick Start
 
-### 1. Run the Backend Installer Daemon
+### 1. Build and Run the Safe-Rust Installer Daemon (`podmesh-installerd`)
 ```bash
-python3 backend/podmesh_installerd.py
-# Listens on /tmp/podmesh-installer.sock
+cd backend
+cargo build --release --bin podmesh-installerd --bin podmesh-installer-cli
+sudo ./target/release/podmesh-installerd --socket /run/podmesh/installer.sock
+# Listens on /run/podmesh/installer.sock (0700 dir, 0600 socket, SO_PEERCRED UID check)
 ```
 
-You can query or drive the daemon directly via JSON over `AF_UNIX`:
+Query state and execute the two-step `plan` -> `apply(plan_hash)` flow over `/run/podmesh/installer.sock`:
 ```bash
-python3 -c '
-import socket, json
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect("/tmp/podmesh-installer.sock")
-s.sendall(b"{\"command\": \"GET_STATE\"}\n")
-print(json.dumps(json.loads(s.recv(4096)), indent=2))
-'
+printf '{"command":"GET_STATE"}\n' | sudo socat -t 30 - UNIX-CONNECT:/run/podmesh/installer.sock
+PLAN_JSON=$(printf '{"command":"plan","config":{"disks":["/dev/vdb"],"raid_profile":"SINGLE","hostname":"podmesh-node-01","cluster_role":"AUTONOMOUS"}}\n' | sudo socat -t 30 - UNIX-CONNECT:/run/podmesh/installer.sock)
+PLAN_HASH=$(echo "$PLAN_JSON" | jq -r '.plan_hash')
+printf '{"command":"apply","plan_hash":"%s","config":{"disks":["/dev/vdb"],"raid_profile":"SINGLE","hostname":"podmesh-node-01","cluster_role":"AUTONOMOUS"}}\n' "$PLAN_HASH" | sudo socat -t 30 - UNIX-CONNECT:/run/podmesh/installer.sock
 ```
 
 ### 2. Build and Run the Flutter Linux Wizard
@@ -63,13 +72,6 @@ cd podmesh_installer_ui
 flutter pub get
 flutter build linux --release
 ./build/linux/x64/release/bundle/podmesh_installer_ui
-```
-
-### 3. Launch the Dual-Disk QEMU/SPICE Automation Harness
-```bash
-python3 qemu-spice-test/qemu_spice_harness.py launch
-# Creates ephemeral 20 GiB disk_a.qcow2 & disk_b.qcow2 (ignored by Git)
-# Exposes SPICE display on localhost:5930 and QMP socket at qemu-monitor.sock
 ```
 
 ---

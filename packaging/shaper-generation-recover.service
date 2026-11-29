@@ -1,0 +1,13 @@
+[Unit]
+Description=SHAPER OS Transactional 3-Subvolume Generation Crash Recovery Gate
+DefaultDependencies=no
+After=local-fs.target
+Before=mariadb-canary.service shaper-funit-vault.service shaper-funit-build-broker.service shaper-ramure-engine.service shaper-space-vm@canary.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/shaper-btrfs-generation-switch --recover --reboot-to-activate
+
+[Install]
+WantedBy=multi-user.target
