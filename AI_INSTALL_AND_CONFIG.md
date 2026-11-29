@@ -23,10 +23,26 @@
 
 ---
 
-## 2. Starting the Headless Safe-Rust Installer Daemon
+## 2. Installing & Starting the Headless Safe-Rust Installer Daemon
+
+### 2.0 Signed Debian 13 (Trixie) APT Repository (`deb.xavdp.pro`)
+
+OpenPGP signing key fingerprint: `870B 1386 5A81 810E 1910 9668 A7DE 52F6 2814 551B`.
 
 ```bash
-PODMESH_INSTALLER_DRY_RUN=0 /usr/local/bin/podmesh-installerd --socket /run/podmesh/installer.sock &
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://deb.xavdp.pro/keys/xavdp-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/xavdp.gpg > /dev/null
+sudo chmod 0644 /etc/apt/keyrings/xavdp.gpg
+printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/xavdp.gpg] https://deb.xavdp.pro/podmesh trixie-stable main' \
+  | sudo tee /etc/apt/sources.list.d/podmesh.list
+sudo apt update && sudo apt install -y podmesh-installer
+```
+
+### 2.1 Starting the Socket Daemon
+
+```bash
+PODMESH_INSTALLER_DRY_RUN=0 /usr/sbin/podmesh-installerd --socket /run/podmesh/installer.sock &
 for _ in $(seq 1 30); do
   [ -S /run/podmesh/installer.sock ] && break
   sleep 0.1

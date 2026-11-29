@@ -249,7 +249,7 @@ pub fn validate_disk_device_syntax(disk: &str) -> Result<(), String> {
         || valid_loop)
     {
         return Err(format!(
-            "unsupported or non-canonical block device syntax '{disk}' (expected whole-disk /dev/sd[a-z]+, /dev/vd[a-z]+, /dev/nvme<N>n<M>, or /dev/loop<N>)"
+            "unsupported or non-canonical block device syntax '{disk}' (expected whole-disk /dev/sd[a-z]+, /dev/vd[a-z]+, /dev/xvd[a-z]+, /dev/nvme<N>n<M>, or /dev/loop<N>)"
         ));
     }
     Ok(())
@@ -320,10 +320,10 @@ pub fn verify_safe_target_disk(disk: &str) -> Result<(), String> {
     if kname.is_empty() || kname.contains('/') {
         return Err(format!("unsupported nested device path: {disk}"));
     }
-    let allowed_prefix = ["sd", "vd", "nvme", "loop"];
+    let allowed_prefix = ["sd", "vd", "xvd", "nvme", "loop"];
     if !allowed_prefix.iter().any(|p| kname.starts_with(p)) {
         return Err(format!(
-            "unsupported block device family for {disk}; expected /dev/sd*, /dev/vd*, /dev/nvme*, or /dev/loop*"
+            "unsupported block device family for {disk}; expected /dev/sd*, /dev/vd*, /dev/xvd*, /dev/nvme*, or /dev/loop*"
         ));
     }
 
@@ -347,13 +347,24 @@ pub fn verify_safe_target_disk(disk: &str) -> Result<(), String> {
     }
 
     let matches_disk_or_partition = |dev_field: &str, base: &str| -> bool {
-        dev_field == base
-            || (dev_field.starts_with(base)
-                && dev_field[base.len()..]
-                    .chars()
-                    .next()
-                    .map(|c| c.is_ascii_digit() || c == 'p')
-                    .unwrap_or(false))
+        if dev_field == base {
+            return true;
+        }
+        let Some(rest) = dev_field.strip_prefix(base) else {
+            return false;
+        };
+        let ends_digit = base
+            .as_bytes()
+            .last()
+            .map(|b| b.is_ascii_digit())
+            .unwrap_or(false);
+        if ends_digit {
+            rest.strip_prefix('p')
+                .map(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false)
+        } else {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+        }
     };
 
     let sys_block = PathBuf::from(format!("/sys/class/block/{canon_kname}"));
@@ -2728,9 +2739,12 @@ mod tests {
         assert!(validate_raid_profile_disk_cardinality("SINGLE", 2).is_err());
         assert!(validate_raid_profile_disk_cardinality("SINGLE", 1).is_ok());
         assert!(validate_disk_device_syntax("/dev/vda").is_ok());
+        assert!(validate_disk_device_syntax("/dev/xvda").is_ok());
         assert!(validate_disk_device_syntax("/dev/nvme0n1").is_ok());
         assert!(validate_disk_device_syntax("/dev/loop0").is_ok());
         assert!(validate_disk_device_syntax("/dev/vda1").is_err());
         assert!(validate_disk_device_syntax("/dev/disk/by-id/virtio-test").is_err());
+        let xvda_err = verify_safe_target_disk("/dev/xvdazz_nonexistent").unwrap_err();
+        assert!(!xvda_err.contains("unsupported block device family"));
     }
 }
