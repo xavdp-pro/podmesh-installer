@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-qemu_spice_harness.py: Banc d'essai automatisé QEMU / KVM avec pilote SPICE
-Permet :
-1. De lancer une VM de test Debian 13 avec deux disques virtuels (pour tester le RAID 1 / RAID 0)
-2. D'activer le serveur d'affichage SPICE avec support de l'agent invité (spice-vdagent)
-3. De piloter la VM par clavier / souris via le moniteur QEMU (sendkey, screendump, etc.)
+qemu_spice_harness.py: Automated QEMU / KVM test harness with SPICE display driver.
+Provides:
+1. Debian 13 test VM launch with dual virtual disks (for RAID 1 / RAID 0 testing)
+2. SPICE display server with guest agent support (spice-vdagent)
+3. Automated keyboard/mouse control via the QEMU QMP monitor (sendkey, screendump, etc.)
 """
 
 import os
@@ -23,12 +23,12 @@ def create_virtual_disks():
     os.makedirs(VM_DIR, exist_ok=True)
     for disk in [DISK_A, DISK_B]:
         if not os.path.exists(disk):
-            print(f"[QEMU] Création du disque virtuel {disk} (20 Go)...")
+            print(f"[QEMU] Creating virtual disk {disk} (20 GB)...")
             subprocess.run(["qemu-img", "create", "-f", "qcow2", disk, "20G"], check=True)
 
 def send_monitor_command(cmd):
     if not os.path.exists(MONITOR_SOCKET):
-        print(f"[MONITOR] Socket introuvable : {MONITOR_SOCKET}")
+        print(f"[MONITOR] Socket not found: {MONITOR_SOCKET}")
         return None
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(MONITOR_SOCKET)
@@ -45,7 +45,7 @@ def launch_vm(iso_path=None):
     if os.path.exists(MONITOR_SOCKET):
         os.remove(MONITOR_SOCKET)
 
-    # Détecte si KVM est accessible sans sudo, sinon bascule sur TCG accéléré
+    # Detect whether KVM is accessible without sudo; otherwise fall back to TCG
     use_kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     accel = ["-enable-kvm", "-cpu", "host"] if use_kvm else ["-accel", "tcg", "-cpu", "qemu64"]
 
@@ -67,9 +67,9 @@ def launch_vm(iso_path=None):
     if iso_path and os.path.exists(iso_path):
         cmd.extend(["-cdrom", iso_path, "-boot", "d"])
 
-    print(f"[QEMU] Lancement VM avec SPICE sur port {SPICE_PORT}...")
+    print(f"[QEMU] Launching VM with SPICE on port {SPICE_PORT}...")
     subprocess.run(cmd, check=True)
-    print(f"[QEMU] VM active. Connectez-vous avec: spicy -h localhost -p {SPICE_PORT}")
+    print(f"[QEMU] VM active. Connect using: spicy -h localhost -p {SPICE_PORT}")
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "launch":

@@ -71,7 +71,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
   // Installation Progress State
   bool _isInstalling = false;
   double _progress = 0.0;
-  String _statusText = 'Prêt pour l\'installation';
+  String _statusText = 'Ready to install';
   final List<String> _logs = [];
   Timer? _pollingTimer;
 
@@ -117,28 +117,28 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
       _isInstalling = true;
       _currentStep = 3;
       _progress = 0.05;
-      _statusText = 'Création des partitions GPT & ESP EFI...';
-      _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] Début du partitionnement bare-metal...');
+      _statusText = 'Creating GPT partitions & EFI System Partition...';
+      _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] Starting bare-metal partitioning...');
     });
 
     _pollingTimer = Timer.periodic(const Duration(milliseconds: 1200), (timer) {
       setState(() {
         if (_progress < 0.25) {
           _progress = 0.25;
-          _statusText = 'Formatage Btrfs DUP/RAID1 & Subvolumes...';
-          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] Pool Btrfs MeshFS monté : @root, @var_shaper, @meshfs_cas');
+          _statusText = 'Formatting Btrfs DUP/RAID1 & Subvolumes...';
+          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] MeshFS Btrfs pool mounted: @root, @var_shaper, @meshfs_cas');
         } else if (_progress < 0.55) {
           _progress = 0.55;
-          _statusText = 'Extraction Debian 13 (Trixie) & Kernel 6.12...';
-          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] Déploiement rootfs sans port TCP public (GEM-001)');
+          _statusText = 'Extracting Debian 13 (Trixie) & Kernel 6.12...';
+          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] Deploying rootfs with zero open public TCP ports (GEM-001)');
         } else if (_progress < 0.85) {
           _progress = 0.85;
-          _statusText = 'Scellement WireGuard & Sockets Unix /var/run/shaper...';
-          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] Invariant FUnits activé : sockets AF_UNIX stricts');
+          _statusText = 'Sealing WireGuard & /var/run/shaper Unix sockets...';
+          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] FUnits invariant enabled: strict AF_UNIX sockets');
         } else if (_progress < 1.0) {
           _progress = 1.0;
-          _statusText = 'Installation terminée avec succès !';
-          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] GRUB EFI redondant déployé. Système prêt.');
+          _statusText = 'Installation completed!';
+          _logs.add('[${DateTime.now().toIso8601String().substring(11, 19)}] Redundant GRUB EFI deployed. System ready.');
           timer.cancel();
         }
       });
@@ -195,10 +195,10 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _buildStepItem(0, '1. Disques & Stockage', Icons.storage),
-                _buildStepItem(1, '2. Profils RAID & MeshFS', Icons.tune),
-                _buildStepItem(2, '3. Réseau & WireGuard', Icons.lock),
-                _buildStepItem(3, '4. Déploiement & Logs', Icons.terminal),
+                _buildStepItem(0, '1. Disks & Storage', Icons.storage),
+                _buildStepItem(1, '2. RAID & MeshFS Profiles', Icons.tune),
+                _buildStepItem(2, '3. Network & WireGuard', Icons.lock),
+                _buildStepItem(3, '4. Deployment & Logs', Icons.terminal),
                 const Spacer(),
                 Container(
                   padding: const EdgeInsets.all(12),
@@ -210,9 +210,9 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: const [
-                      Text('PILOTE SPICE ACTIF', style: TextStyle(color: Color(0xFF10B981), fontSize: 11, fontWeight: FontWeight.bold)),
+                      Text('SPICE DRIVER ACTIVE', style: TextStyle(color: Color(0xFF10B981), fontSize: 11, fontWeight: FontWeight.bold)),
                       SizedBox(height: 4),
-                      Text('Port: 5930 · QXL Video\nAgent IA: Contrôle clavier/souris', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10)),
+                      Text('Port: 5930 · QXL Video\nAI Agent: Keyboard/mouse control', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10)),
                     ],
                   ),
                 ),
@@ -287,12 +287,12 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          'Sélection des Périphériques de Stockage',
+          'Select Storage Devices',
           style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
         ),
         const SizedBox(height: 8),
         const Text(
-          'Sélectionnez un ou plusieurs disques pour la création du pool racine Btrfs et la réplication EFI redondante.',
+          'Select one or more disks to build the Btrfs root pool and redundant EFI boot partitions.',
           style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
         ),
         const SizedBox(height: 24),
@@ -315,7 +315,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
                   value: disk.isSelected,
                   activeColor: const Color(0xFF6366F1),
                   title: Text('${disk.name} (${disk.path})', style: const TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: Text('${disk.model} · ${disk.sizeGb} Go · Interface: ${disk.transport}',
+                  subtitle: Text('${disk.model} · ${disk.sizeGb} GB · Interface: ${disk.transport}',
                       style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12)),
                   onChanged: (val) {
                     setState(() {
@@ -338,7 +338,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
                 backgroundColor: const Color(0xFF6366F1),
                 padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
               ),
-              child: const Text('Suivant : Profils RAID ➔', style: TextStyle(fontWeight: FontWeight.bold)),
+              child: const Text('Next: RAID Profiles ➔', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
         ),
@@ -351,31 +351,31 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          'Configuration des Profils RAID & MeshFS',
+          'Configure RAID & MeshFS Profiles',
           style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
         ),
         const SizedBox(height: 8),
         const Text(
-          'Choisissez le niveau de redondance pour le système d\'exploitation et le stockage CAS.',
+          'Choose the redundancy level for the operating system and CAS storage pool.',
           style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
         ),
         const SizedBox(height: 24),
         _buildRaidOption(
           'RAID1',
-          'RAID 1 Btrfs (Miroir Redondant - Recommandé)',
-          'Données et métadonnées répliquées sur 2 disques. Survie garantie à la perte totale d\'un disque.',
+          'Btrfs RAID 1 (Redundant Mirror - Recommended)',
+          'Data and metadata mirrored across 2 disks. Survives complete loss of a single disk.',
           Icons.shield,
         ),
         _buildRaidOption(
           'RAID0',
-          'RAID 0 Btrfs (Agrégation / Performance Maximale)',
-          'Agrégation par bandes. Débit d\'I/O doublé, aucune tolérance de panne physique.',
+          'Btrfs RAID 0 (Striped / Maximum Throughput)',
+          'Striped across disks. Doubles I/O throughput with zero hardware fault tolerance.',
           Icons.speed,
         ),
         _buildRaidOption(
           'RAID5',
-          'RAID 5 / 6 Btrfs (Parité Distribuée)',
-          'Nécessite au moins 3 disques. Capacité optimisée avec parité tournante.',
+          'Btrfs RAID 5 / 6 (Distributed Parity)',
+          'Requires at least 3 disks. Capacity-optimized layout with rotating parity.',
           Icons.view_array,
         ),
         const Spacer(),
@@ -385,7 +385,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
             OutlinedButton(
               onPressed: () => setState(() => _currentStep = 0),
               style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16)),
-              child: const Text('⬅ Précédent'),
+              child: const Text('⬅ Back'),
             ),
             ElevatedButton(
               onPressed: () => setState(() => _currentStep = 2),
@@ -393,7 +393,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
                 backgroundColor: const Color(0xFF6366F1),
                 padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
               ),
-              child: const Text('Suivant : Réseau ➔', style: TextStyle(fontWeight: FontWeight.bold)),
+              child: const Text('Next: Network ➔', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
         ),
@@ -447,19 +447,19 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          'Identité du Nœud & Sécurisation WireGuard (GEM-001)',
+          'Node Identity & WireGuard Hardening (GEM-001)',
           style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
         ),
         const SizedBox(height: 8),
         const Text(
-          'Aucun port TCP public n\'est ouvert. Le nœud communique exclusivement en PULL chiffré.',
+          'Zero open public TCP ports. The node communicates exclusively over encrypted PULL WireGuard.',
           style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
         ),
         const SizedBox(height: 24),
         TextField(
           controller: _hostnameController,
           decoration: const InputDecoration(
-            labelText: 'Nom d\'hôte (Hostname)',
+            labelText: 'Hostname',
             border: OutlineInputBorder(),
             filled: true,
             fillColor: Color(0xFF1E293B),
@@ -469,7 +469,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
         TextField(
           controller: _wireguardKeyController,
           decoration: const InputDecoration(
-            labelText: 'Clé d\'adhésion Maillage WireGuard (Optionnel)',
+            labelText: 'WireGuard Mesh Join Key (Optional)',
             border: OutlineInputBorder(),
             filled: true,
             fillColor: Color(0xFF1E293B),
@@ -482,7 +482,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
             OutlinedButton(
               onPressed: () => setState(() => _currentStep = 1),
               style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16)),
-              child: const Text('⬅ Précédent'),
+              child: const Text('⬅ Back'),
             ),
             ElevatedButton(
               onPressed: _startInstallation,
@@ -490,7 +490,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
                 backgroundColor: const Color(0xFF10B981),
                 padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 16),
               ),
-              child: const Text('Lancer l\'Installation Bare-Metal 🚀', style: TextStyle(fontWeight: FontWeight.bold)),
+              child: const Text('Start Bare-Metal Installation 🚀', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
         ),
@@ -503,7 +503,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          _progress == 1.0 ? 'Installation Réussie !' : 'Installation en Cours...',
+          _progress == 1.0 ? 'Installation Complete!' : 'Installation in Progress...',
           style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
         ),
         const SizedBox(height: 8),
@@ -523,7 +523,7 @@ class _InstallerWizardScreenState extends State<InstallerWizardScreen> {
         ),
         const SizedBox(height: 24),
         const Text(
-          'Journal d\'Événements Système (Temps Réel) :',
+          'Real-Time System Event Log:',
           style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF94A3B8)),
         ),
         const SizedBox(height: 8),

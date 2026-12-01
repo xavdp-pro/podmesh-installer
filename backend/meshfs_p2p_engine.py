@@ -83,7 +83,7 @@ class MeshFSP2PEngine:
 
         file_size = os.path.getsize(source_path)
         start_time = time.time()
-        print(f"[*] Ingestion P2P de '{target_rel_path}' ({file_size} octets)...")
+        print(f"[*] P2P ingestion of '{target_rel_path}' ({file_size} bytes)...")
 
         manifest = {
             "file": target_rel_path,
@@ -102,7 +102,7 @@ class MeshFSP2PEngine:
                 all_chunks_concat.extend(c_hash.encode("ascii"))
                 manifest["chunks"].append(f"blake3:{c_hash}")
 
-                # 1. Écriture locale dans `<chunks>/<prefix>/<blake3>` (100% compatible Rust MeshFS/PMBS)
+                # 1. Local write into `<chunks>/<prefix>/<blake3>` (100% compatible with Rust MeshFS/PMBS)
                 c_path = cas_chunk_path(self.cas_dir, c_hash)
                 os.makedirs(os.path.dirname(c_path), exist_ok=True)
                 if not os.path.exists(c_path):
@@ -113,19 +113,19 @@ class MeshFSP2PEngine:
                         os.fsync(cf.fileno())
                     os.replace(tmp_path, c_path)
 
-                # 2. Diffusion P2P parallèle vers les autres nœuds du cluster
+                # 2. Parallel P2P broadcast to cluster peers
                 self._replicate_chunk_to_peers(c_path, c_hash)
                 chunk_idx += 1
 
         merkle_root = blake3_hex(bytes(all_chunks_concat))
         manifest["merkle_root"] = f"blake3:{merkle_root}"
 
-        # Sauvegarde du manifest
+        # Save manifest
         manifest_path = os.path.join(self.meta_dir, f"{merkle_root}.json")
         with open(manifest_path, "w", encoding="utf-8") as mf:
             json.dump(manifest, mf, indent=2)
 
-        # Matérialisation du volume pour Podman
+        # Materialize volume pointer for Podman
         target_vol_path = os.path.join(self.vol_dir, target_rel_path)
         os.makedirs(os.path.dirname(target_vol_path), exist_ok=True)
         if os.path.exists(target_vol_path):
@@ -135,7 +135,7 @@ class MeshFSP2PEngine:
 
         elapsed = time.time() - start_time
         speed_mb = (file_size / (1024*1024)) / elapsed if elapsed > 0 else 0
-        print(f"[SUCCÈS] Ingestion terminée en {elapsed:.2f} s ({speed_mb:.1f} Mo/s) | Merkle: blake3:{merkle_root[:12]}...")
+        print(f"[SUCCESS] Ingestion completed in {elapsed:.2f} s ({speed_mb:.1f} MB/s) | Merkle: blake3:{merkle_root[:12]}...")
         return manifest
 
     def _replicate_chunk_to_peers(self, chunk_local_path, chunk_hash):
@@ -169,7 +169,7 @@ class MeshFSP2PEngine:
         clean_root = merkle_root.removeprefix("blake3:")
         manifest_path = os.path.join(self.meta_dir, f"{clean_root}.json")
         if not os.path.exists(manifest_path):
-            raise FileNotFoundError(f"Manifest {merkle_root} introuvable")
+            raise FileNotFoundError(f"Manifest {merkle_root} not found")
 
         with open(manifest_path, "r", encoding="utf-8") as mf:
             manifest = json.load(mf)
@@ -189,7 +189,7 @@ class MeshFSP2PEngine:
                         raise ValueError(f"BLAKE3 integrity mismatch on chunk {clean_hash}")
                     out_f.write(data)
 
-        print(f"[OK] Fichier reconstruit et vérifié (BLAKE3) avec succès : {output_path}")
+        print(f"[OK] File reconstructed and verified (BLAKE3): {output_path}")
 
     def _pull_chunk_from_peers(self, c_hash, target_path):
         clean = c_hash.removeprefix("blake3:")

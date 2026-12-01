@@ -20,3 +20,5 @@ backend/target/
 __pycache__/
 *.py[cod]
 .venv/
+*.deb
+dist/*.deb

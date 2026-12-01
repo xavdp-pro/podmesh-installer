@@ -50,45 +50,45 @@ def run_ssh(host, cmd):
     return res.returncode == 0, res.stdout.strip(), res.stderr.strip()
 
 def initialize_pool():
-    print(f"=== Initialisation MeshFS Pool (10 Go - Réplication 3x) ===")
+    print("=== Initializing MeshFS Pool (10 GB - 3x Replication) ===")
     for node in NODES:
         host = node["host"]
-        print(f"[*] Configuration de {node['name']} ({host})...")
+        print(f"[*] Configuring {node['name']} ({host})...")
         ok, out, err = run_ssh(host, "mkdir -p /var/lib/meshfs/{chunks,volumes,meta}")
         if not ok:
-            print(f"[!] Erreur sur {host}: {err}")
+            print(f"[!] Error on {host}: {err}")
             return False
         
-        # Injection des métadonnées du pool
+        # Write pool metadata
         meta_json = json.dumps(POOL_META, indent=2)
         write_cmd = f"cat << 'EOF' > /var/lib/meshfs/meta/pool.json\n{meta_json}\nEOF"
         ok, _, err = run_ssh(host, write_cmd)
         if not ok:
-            print(f"[!] Impossible d'écrire les métadonnées sur {host}: {err}")
+            print(f"[!] Failed to write metadata on {host}: {err}")
             return False
-        print(f"    -> Répertoire et pool.json configurés avec succès.")
+        print("    -> Directory layout and pool.json configured.")
 
-    # Enregistrer le fichier local de configuration
+    # Save local configuration file
     local_path = os.path.expanduser("~/meshfs-pool.json")
     with open(local_path, "w") as f:
         json.dump(POOL_META, f, indent=2)
-    print(f"[OK] Pool enregistré localement: {local_path}")
+    print(f"[OK] Pool saved locally: {local_path}")
     return True
 
 def write_replicated_file(local_file_path, meshfs_target_name):
     if not os.path.exists(local_file_path):
-        print(f"[!] Fichier introuvable: {local_file_path}")
+        print(f"[!] File not found: {local_file_path}")
         return False
 
     file_size = os.path.getsize(local_file_path)
-    print(f"\n[*] Écriture répliquée de '{meshfs_target_name}' ({file_size} octets)...")
+    print(f"\n[*] Replicated write of '{meshfs_target_name}' ({file_size} bytes)...")
 
-    # Calcul BLAKE3 complet sur disque
+    # Compute full BLAKE3 digest on disk
     with open(local_file_path, "rb") as f:
         file_hash = blake3_hex(f.read())
     print(f"    Merkle Root: blake3:{file_hash}")
 
-    # Découpage et réplication vers les 3 nœuds dans `/var/lib/meshfs/chunks/<prefix>/<blake3>`
+    # Slice and replicate across all 3 nodes into `/var/lib/meshfs/chunks/<prefix>/<blake3>`
     chunk_index = 0
     with open(local_file_path, "rb") as f:
         while chunk_data := f.read(4 * 1024 * 1024):
@@ -98,18 +98,18 @@ def write_replicated_file(local_file_path, meshfs_target_name):
             with open(tmp_chunk_path, "wb") as cf:
                 cf.write(chunk_data)
 
-            # Envoi vers les 3 nœuds
+            # Push to all 3 nodes
             for node in NODES:
                 host = node["host"]
                 run_ssh(host, f"mkdir -p /var/lib/meshfs/chunks/{prefix}")
                 target_dest = f"/var/lib/meshfs/chunks/{prefix}/{c_hash}"
-                # SCP vers le nœud
+                # SCP to peer node
                 cp_res = subprocess.run([
                     "scp", "-o", "StrictHostKeyChecking=no",
                     tmp_chunk_path, f"root@{host}:{target_dest}"
                 ], capture_output=True)
                 if cp_res.returncode != 0:
-                    print(f"    [!] Erreur transfert chunk vers {node['name']}")
+                    print(f"    [!] Chunk transfer error to {node['name']}")
                 else:
                     print(f"    [+] Chunk #{chunk_index} ({len(chunk_data)}B, hash:{c_hash[:8]}...) -> {node['name']} [OK]")
             
@@ -117,7 +117,7 @@ def write_replicated_file(local_file_path, meshfs_target_name):
                 os.remove(tmp_chunk_path)
             chunk_index += 1
 
-    print(f"[SUCCÈS] Fichier '{meshfs_target_name}' écrit et répliqué à 100% sur les 3 nœuds.")
+    print(f"[SUCCESS] File '{meshfs_target_name}' written and 100% replicated across all 3 nodes.")
     return True
 
 if __name__ == "__main__":

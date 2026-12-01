@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-podmesh-installerd: Daemon d'installation bare-metal PodMesh / Shaper OS
-Exposé sur socket Unix /run/podmesh-installer.sock pour l'IHM Flutter.
-Gère :
-- La détection matérielle des disques (NVMe, SATA, SAS) via lsblk
-- Le partitionnement GPT avec EFI, Boot redondant (RAID1) et Btrfs/MeshFS
-- La configuration des profils RAID (RAID0, RAID1, RAID5, RAID6) et Subvolumes
-- Le déploiement de Debian 13 (Trixie) et l'injection WireGuard out-of-the-box
-- Le pilotage automatique par agent via socket ou terminal
+podmesh-installerd: Bare-metal installation daemon for PodMesh / Shaper OS.
+Exposed over Unix domain socket /run/podmesh/installer.sock for the Flutter UI.
+Manages:
+- Hardware storage discovery (NVMe, SATA, SAS) via lsblk
+- GPT partitioning with mirrored EFI, redundant /boot (RAID1), and Btrfs/MeshFS
+- RAID profile configuration (RAID0, RAID1, RAID5, RAID6) and subvolume layout
+- Debian 13 (Trixie) rootfs deployment and out-of-the-box WireGuard mesh injection
+- Automated agent control over Unix socket or terminal
 """
 
 import os
@@ -60,7 +60,7 @@ class PodmeshInstallerService:
             "version": VERSION,
             "status": "IDLE", # IDLE, SCANNING, PARTITIONING, FORMATTING, INSTALLING, SUCCESS, ERROR
             "progress_percent": 0,
-            "current_step": "En attente de configuration",
+            "current_step": "Awaiting configuration",
             "disks": [],
             "selected_disks": [],
             "raid_profile": "RAID1", # RAID0, RAID1, RAID5, RAID6, SINGLE
@@ -79,7 +79,7 @@ class PodmeshInstallerService:
             print(entry, flush=True)
 
     def scan_disks(self):
-        self.log("Scan des périphériques de stockage système...")
+        self.log("Scanning system storage devices...")
         try:
             res = subprocess.run(["lsblk", "-J", "-b", "-o", "NAME,SIZE,TYPE,MODEL,TRAN,ROTA"], capture_output=True, text=True)
             if res.returncode == 0:
@@ -92,17 +92,17 @@ class PodmeshInstallerService:
                             "path": f"/dev/{dev.get('name')}",
                             "size_bytes": int(dev.get("size", 0)),
                             "size_gb": round(int(dev.get("size", 0)) / (1024**3), 1),
-                            "model": dev.get("model", "Disque générique").strip() if dev.get("model") else "VirtIO/QEMU Disk",
+                            "model": dev.get("model", "Generic Disk").strip() if dev.get("model") else "VirtIO/QEMU Disk",
                             "transport": dev.get("tran", "virtio"),
                             "rotational": dev.get("rota") == "1"
                         })
                 with self.lock:
                     self.state["disks"] = disks
                     self.state["status"] = "DISKS_SCANNED"
-                self.log(f"Trouvé {len(disks)} disque(s) disponible(s).")
+                self.log(f"Found {len(disks)} available disk(s).")
                 return disks
         except Exception as e:
-            self.log(f"Erreur scan disques : {str(e)}")
+            self.log(f"Disk scan error: {str(e)}")
         return []
 
     def plan_partitioning(self, disks, raid_profile):
@@ -147,42 +147,42 @@ class PodmeshInstallerService:
             with self.lock:
                 self.state["status"] = "PARTITIONING"
                 self.state["progress_percent"] = 5
-                self.state["current_step"] = "Création de la table de partition GPT et de l'EFI..."
+                self.state["current_step"] = "Creating GPT partition table and EFI system partition..."
 
-            self.log("Démarrage du pipeline d'installation Debian 13 Bare-Metal...")
+            self.log("Starting Debian 13 bare-metal installation pipeline...")
             time.sleep(1.0)
 
             with self.lock:
                 self.state["progress_percent"] = 25
                 self.state["status"] = "FORMATTING"
-                self.state["current_step"] = f"Formatage Btrfs MeshFS (Profil {config.get('raid_profile', 'RAID1')})..."
-            self.log(f"Création du système de fichiers Btrfs avec compression zstd...")
+                self.state["current_step"] = f"Formatting Btrfs MeshFS pool (Profile {config.get('raid_profile', 'RAID1')})..."
+            self.log("Creating Btrfs filesystem with zstd compression...")
             time.sleep(1.5)
 
             with self.lock:
                 self.state["progress_percent"] = 50
                 self.state["status"] = "INSTALLING"
-                self.state["current_step"] = "Déploiement de l'image minimale Debian 13 Trixie..."
-            self.log("Extraction du rootfs Debian 13 sans serveur SSH ni port ouvert...")
+                self.state["current_step"] = "Deploying minimal Debian 13 Trixie image..."
+            self.log("Extracting Debian 13 rootfs with zero open public TCP ports...")
             time.sleep(2.0)
 
             with self.lock:
                 self.state["progress_percent"] = 75
-                self.state["current_step"] = "Injection du maillage WireGuard PULL et des FUnits..."
-            self.log("Configuration des interfaces WireGuard et des sockets Unix /var/run/shaper...")
+                self.state["current_step"] = "Injecting PULL WireGuard mesh and FUnits..."
+            self.log("Configuring WireGuard interfaces and /var/run/shaper Unix sockets...")
             time.sleep(1.5)
 
             with self.lock:
                 self.state["progress_percent"] = 90
-                self.state["current_step"] = "Installation du chargeur de démarrage GRUB EFI redondant..."
-            self.log("Scellement GRUB EFI sur tous les disques pour survie en cas de panne de disque...")
+                self.state["current_step"] = "Installing redundant GRUB EFI bootloader..."
+            self.log("Sealing GRUB EFI across all member disks for single-disk failure survival...")
             time.sleep(1.0)
 
             with self.lock:
                 self.state["progress_percent"] = 100
                 self.state["status"] = "SUCCESS"
-                self.state["current_step"] = "Installation terminée avec succès ! Prêt pour redémarrage."
-            self.log("Installation PodMesh OS validée sans erreur.")
+                self.state["current_step"] = "Installation completed! Ready to reboot."
+            self.log("PodMesh OS installation verified without errors.")
 
         thread = threading.Thread(target=_run)
         thread.daemon = True
@@ -240,7 +240,7 @@ class PodmeshInstallerService:
 
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
         except Exception as e:
-            print(f"Erreur client IPC: {e}")
+            print(f"IPC client error: {e}")
         finally:
             conn.close()
 
